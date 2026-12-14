@@ -1,7 +1,7 @@
 {
   "name": "alarm-sinai-desktop",
   "productName": "Alarm Sinai",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Alarm Sinai — Windows control panel (alarm, sensors, generator, cameras, history)",
   "author": "Alarm Sinai",
   "private": true,

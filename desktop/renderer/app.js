@@ -507,6 +507,9 @@ function openLiveBig(cam, opts = {}) {
 
   // ── media ──
   const stage = h('div', { class: 'stage' });
+  // Everything that shows the picture lives in zoomLayer, which is scaled/moved for zoom.
+  const zoomLayer = h('div', { class: 'zoom-layer' });
+  stage.append(zoomLayer);
   let liveBox = null;
   const playVideo = h('video', { playsInline: true });
   playVideo.muted = true;
@@ -516,7 +519,8 @@ function openLiveBig(cam, opts = {}) {
   // Preview while dragging the red line: a single recorded frame at that moment.
   const previewImg = h('img', { alt: '' });
   const previewBox = h('div', { class: 'media-box preview-box hidden' }, previewImg);
-  stage.append(previewBox, loading);
+  zoomLayer.append(previewBox);
+  stage.append(loading);
   fitRotated(previewBox, previewImg, cam);
 
   const showLive = () => {
@@ -525,7 +529,7 @@ function openLiveBig(cam, opts = {}) {
     playVideo.pause(); playVideo.removeAttribute('src'); playVideo.load();
     playBox.remove();
     liveBox = liveMedia(cam, 'main');
-    stage.prepend(liveBox);
+    zoomLayer.prepend(liveBox);
     previewBox.classList.add('hidden');
     loading.classList.add('hidden');
     P.follow = true;
@@ -534,12 +538,13 @@ function openLiveBig(cam, opts = {}) {
   };
   const showPlayback = () => {
     if (liveBox) { stopMedia(liveBox); liveBox.remove(); liveBox = null; }
-    if (!playBox.isConnected) stage.prepend(playBox);
+    if (!playBox.isConnected) zoomLayer.prepend(playBox);
     P.mode = 'play';
   };
 
   // ── controls ──
   const timeLabel = h('span', { class: 'time-label' });
+  const zoomLabel = h('span', { class: 'small c-orange' });
   const playBtn = h('button', { class: 'btn', title: 'הפעלה / השהיה (רווח)', onclick: () => togglePlay() });
   const liveBtn = h('button', { class: 'btn live-btn', text: '● שידור חי', onclick: () => showLive() });
   // Playback speed: one button per rate, the active one highlighted.
@@ -574,6 +579,11 @@ function openLiveBig(cam, opts = {}) {
       h('span', { class: 'sep' }),
       step(-60), step(-10), playBtn, step(10), step(60), speed, liveBtn,
       h('span', { class: 'sep' }),
+      h('button', { class: 'btn small', text: '🔍+', title: 'הגדלה (או גלגלת העכבר על התמונה)', onclick: () => zoomCenter(1.5) }),
+      h('button', { class: 'btn small', text: '🔍−', title: 'הקטנה', onclick: () => zoomCenter(1 / 1.5) }),
+      h('button', { class: 'btn small', text: '⛶', title: 'כל התמונה', onclick: () => zoomReset() }),
+      zoomLabel,
+      h('span', { class: 'sep' }),
       h('button', { class: 'btn', text: '📷 תמונה', onclick: () => saveSnapshot(cam, status) }),
       h('button', { class: 'btn primary', text: '💾 שמירת וידאו', onclick: () => saveMinutes() }), minutes, saveLabel,
       status,
@@ -587,9 +597,53 @@ function openLiveBig(cam, opts = {}) {
       h('div', { class: 'tl-wrap' }, track, ticksLayer)));
 
   const overlay = h('div', { class: 'fullscreen' }, stage, bar);
-  // A click on the picture itself leaves full screen (back to where you were).
-  stage.addEventListener('click', () => close());
-  stage.title = 'לחיצה — יציאה ממסך מלא';
+  // ── zoom: wheel zooms at the cursor, drag moves around, click (without dragging) exits ──
+  const Z = { z: 1, x: 0, y: 0 };
+  const applyZoom = () => {
+    const W = stage.clientWidth, H = stage.clientHeight;
+    // Keep the picture covering the screen: no empty margins when zoomed in.
+    Z.x = Math.min(0, Math.max(W - W * Z.z, Z.x));
+    Z.y = Math.min(0, Math.max(H - H * Z.z, Z.y));
+    zoomLayer.style.transform = `translate(${Z.x}px, ${Z.y}px) scale(${Z.z})`;
+    zoomLabel.textContent = Z.z > 1.01 ? `${Z.z.toFixed(1)}x` : '';
+    stage.classList.toggle('zoomed', Z.z > 1.01);
+  };
+  const zoomAt = (factor, cx, cy) => {
+    const z2 = Math.min(8, Math.max(1, Z.z * factor));
+    Z.x = cx - (cx - Z.x) * (z2 / Z.z);
+    Z.y = cy - (cy - Z.y) * (z2 / Z.z);
+    Z.z = z2;
+    applyZoom();
+  };
+  const zoomCenter = (f) => zoomAt(f, stage.clientWidth / 2, stage.clientHeight / 2);
+  const zoomReset = () => { Z.z = 1; Z.x = 0; Z.y = 0; applyZoom(); };
+  stage.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const r = stage.getBoundingClientRect();
+    zoomAt(e.deltaY < 0 ? 1.25 : 0.8, e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+
+  let drag = null;   // { x, y, zx, zy, moved } while the mouse is down on the picture
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, zx: Z.x, zy: Z.y, moved: false };
+    try { stage.setPointerCapture(e.pointerId); } catch {}
+  });
+  stage.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (Math.abs(dx) + Math.abs(dy) > 5) drag.moved = true;
+    if (drag.moved && Z.z > 1.01) { Z.x = drag.zx + dx; Z.y = drag.zy + dy; applyZoom(); }
+  });
+  stage.addEventListener('pointerup', (e) => {
+    const p = drag; drag = null;
+    try { stage.releasePointerCapture(e.pointerId); } catch {}
+    // A plain click on the picture leaves full screen (back to where you were).
+    if (p && !p.moved) close();
+  });
+  stage.addEventListener('pointercancel', () => { drag = null; });
+  window.addEventListener('resize', applyZoom);
+  stage.title = 'גלגלת — זום · גרירה — הזזה · לחיצה — יציאה ממסך מלא';
 
   // ── helpers ──
   const from = () => P.to - P.span;
@@ -761,7 +815,7 @@ function openLiveBig(cam, opts = {}) {
     P.dragging = true;
     wasPlaying = P.mode === 'play' && !playVideo.paused;
     if (wasPlaying) playVideo.pause();
-    track.setPointerCapture(e.pointerId);
+    try { track.setPointerCapture(e.pointerId); } catch {}
     P.pos = tOfX(e.clientX);
     P.follow = false;
     drawHead();
@@ -822,6 +876,7 @@ function openLiveBig(cam, opts = {}) {
     if (closed) return;
     closed = true;
     clearTimeout(idle); clearInterval(tick); clearInterval(refresh);
+    window.removeEventListener('resize', applyZoom);
     document.removeEventListener('keydown', onKey);
     document.removeEventListener('fullscreenchange', onFs);
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
