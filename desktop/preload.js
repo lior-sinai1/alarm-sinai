@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('alarm', {
   addFace: (name) => ipcRenderer.invoke('faces:add', { name }),
   downloadClips: (items) => ipcRenderer.invoke('download:clips', { items }),
   downloadRange: (cameraId, start, end, fileName) => ipcRenderer.invoke('download:range', { cameraId, start, end, fileName }),
+  downloadSnapshot: (cameraId, fileName) => ipcRenderer.invoke('download:snapshot', { cameraId, fileName }),
   showInFolder: (p) => ipcRenderer.invoke('shell:show', p),
   onDownloadProgress: (fn) => {
     const h = (_e, data) => fn(data);

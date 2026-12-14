@@ -461,20 +461,324 @@ function renderLive() {
       liveMedia(c, 'sub')))));
 }
 
+// ─── Full screen view: live + playback with a timeline ───────────────────────
+// Live by default. The timeline (bottom) shows which stretches have footage; drag the
+// red line (or click) to play from there. Playback loads the recording in chunks via
+// /cameras/:id/export, each chunk inside one continuous block, so video time maps
+// straight to clock time. Esc / "יציאה" closes.
+const CHUNK_SEC = 300;
+const SPANS = [[3600, 'שעה'], [6 * 3600, '6 שעות'], [24 * 3600, '24 שעות']];
+
 function openLiveBig(cam) {
-  const media = liveMedia(cam, 'main');
-  modal([
-    h('h2', { text: cam.name }),
-    media,
-    h('div', { class: 'actions' },
-      h('button', { class: 'btn', text: 'שמירת תמונה', onclick: () => saveSnapshot(cam) })),
-  ], { wide: true, onClose: () => stopMedia(media) });
+  const P = {
+    mode: 'live',          // 'live' | 'play'
+    pos: Date.now() / 1000,
+    chunk: null,           // { start, end }
+    blocks: [], events: [],
+    span: 24 * 3600,
+    to: Date.now() / 1000, // right edge of the timeline; follows "now" while live
+    follow: true,
+    dragging: false,
+    rate: 1,
+  };
+  const now = () => Date.now() / 1000;
+
+  // ── media ──
+  const stage = h('div', { class: 'stage' });
+  let liveBox = null;
+  const playVideo = h('video', { playsInline: true, style: { transform: camRotation(cam) } });
+  playVideo.muted = true;
+  const playBox = h('div', { class: 'media-box' }, playVideo);
+  const loading = h('div', { class: 'stage-msg hidden' });
+  stage.append(loading);
+
+  const showLive = () => {
+    P.mode = 'live';
+    P.chunk = null;
+    playVideo.pause(); playVideo.removeAttribute('src'); playVideo.load();
+    playBox.remove();
+    liveBox = liveMedia(cam, 'main');
+    stage.prepend(liveBox);
+    loading.classList.add('hidden');
+    P.follow = true;
+    P.to = now();
+    drawAll();
+  };
+  const showPlayback = () => {
+    if (liveBox) { stopMedia(liveBox); liveBox.remove(); liveBox = null; }
+    if (!playBox.isConnected) stage.prepend(playBox);
+    P.mode = 'play';
+  };
+
+  // ── controls ──
+  const timeLabel = h('span', { class: 'time-label' });
+  const playBtn = h('button', { class: 'btn', title: 'הפעלה / השהיה (רווח)', onclick: () => togglePlay() });
+  const liveBtn = h('button', { class: 'btn live-btn', text: '● שידור חי', onclick: () => showLive() });
+  const speed = h('select', { title: 'מהירות', onchange: () => { P.rate = Number(speed.value); playVideo.playbackRate = P.rate; } },
+    [1, 2, 4, 8].map((r) => h('option', { value: r, text: `x${r}` })));
+  const status = h('span', { class: 'small' });
+  const minutes = h('select', {}, [1, 5, 15, 30, 60].map((m) => h('option', { value: m, text: `${m} דק׳`, selected: m === 5 })));
+  const saveLabel = h('span', { class: 'small muted' });
+  const step = (sec) => h('button', { class: 'btn small', text: sec < 0 ? `-${fmtStep(-sec)}` : `+${fmtStep(sec)}`, onclick: () => seekTo(P.pos + sec, Math.sign(sec)) });
+
+  // ── timeline (left = older, right = newer) ──
+  const track = h('div', { class: 'tl-track', dir: 'ltr' });
+  const blocksLayer = h('div', { class: 'tl-layer' });
+  const eventsLayer = h('div', { class: 'tl-layer' });
+  const ticksLayer = h('div', { class: 'tl-ticks', dir: 'ltr' });
+  const head = h('div', { class: 'tl-head' }, h('span', { class: 'tl-head-label' }));
+  const hover = h('div', { class: 'tl-hover hidden' });
+  track.append(blocksLayer, eventsLayer, head, hover);
+  const spanBtns = SPANS.map(([s, label]) => h('button', { class: 'btn small', text: label, onclick: () => { P.span = s; recenter(); loadRange(); } }));
+  const pan = (dir) => { P.follow = false; P.to = Math.min(now(), P.to + dir * P.span / 2); loadRange(); };
+
+  const bar = h('div', { class: 'full-bar' },
+    h('div', { class: 'row' },
+      h('b', { text: cam.name }), timeLabel,
+      h('span', { class: 'sep' }),
+      step(-60), step(-10), playBtn, step(10), step(60), speed, liveBtn,
+      h('span', { class: 'sep' }),
+      h('button', { class: 'btn', text: '📷 תמונה', onclick: () => saveSnapshot(cam, status) }),
+      h('button', { class: 'btn primary', text: '💾 שמירת וידאו', onclick: () => saveMinutes() }), minutes, saveLabel,
+      status,
+      h('span', { class: 'grow' }),
+      h('button', { class: 'btn', text: '✕ יציאה (Esc)', onclick: () => close() })),
+    h('div', { class: 'row tl-row' },
+      h('div', { class: 'tl-nav' },
+        h('button', { class: 'btn small', text: '‹ אחורה', onclick: () => pan(-1) }),
+        h('button', { class: 'btn small', text: 'קדימה ›', onclick: () => pan(1) }),
+        ...spanBtns),
+      h('div', { class: 'tl-wrap' }, track, ticksLayer)));
+
+  const overlay = h('div', { class: 'fullscreen' }, stage, bar);
+
+  // ── helpers ──
+  const from = () => P.to - P.span;
+  const xOf = (t) => ((t - from()) / P.span) * 100;
+  const tOfX = (clientX) => {
+    const r = track.getBoundingClientRect();
+    return from() + Math.min(1, Math.max(0, (clientX - r.left) / r.width)) * P.span;
+  };
+  const blockAt = (t) => P.blocks.find(([s, e]) => t >= s && t < e);
+
+  function recenter() {
+    // Keep the red line in view when the span changes.
+    if (P.mode === 'live' || P.follow) { P.to = now(); return; }
+    P.to = Math.min(now(), P.pos + P.span / 2);
+  }
+
+  function drawBlocks() {
+    blocksLayer.replaceChildren(...P.blocks
+      .filter(([s, e]) => e > from() && s < P.to)
+      .map(([s, e]) => {
+        const l = Math.max(0, xOf(s)), r = Math.min(100, xOf(e));
+        return h('div', { class: 'tl-block', title: `${fmtTime(s * 1000)} – ${fmtTime(e * 1000)}`, style: { left: l + '%', width: Math.max(0.15, r - l) + '%' } });
+      }));
+    eventsLayer.replaceChildren(...P.events
+      .filter((e) => e.startTime > from() && e.startTime < P.to)
+      .map((e) => h('div', {
+        class: 'tl-event', style: { left: xOf(e.startTime) + '%' },
+        title: `${fmtTime(e.startTime * 1000)} · ${LABELS[e.label] || e.label}${e.subLabel ? ' · ' + e.subLabel : ''}`,
+        onpointerdown: (ev) => { ev.stopPropagation(); seekTo(e.startTime - 3, 1); },
+      })));
+    // Tick labels
+    const stepSec = P.span <= 3600 ? 600 : P.span <= 6 * 3600 ? 3600 : 2 * 3600;
+    const ticks = [];
+    const first = Math.ceil(from() / stepSec) * stepSec;
+    for (let t = first; t <= P.to; t += stepSec) {
+      const d = new Date(t * 1000);
+      const label = d.getHours() === 0 && d.getMinutes() === 0
+        ? `${pad(d.getDate())}/${pad(d.getMonth() + 1)}` : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      ticks.push(h('span', { class: 'tl-tick', style: { left: xOf(t) + '%' }, text: label }));
+    }
+    ticksLayer.replaceChildren(...ticks);
+    spanBtns.forEach((b, i) => b.classList.toggle('primary', SPANS[i][0] === P.span));
+  }
+
+  function drawHead() {
+    const x = xOf(P.pos);
+    head.classList.toggle('hidden', x < 0 || x > 100);
+    head.style.left = Math.min(100, Math.max(0, x)) + '%';
+    head.firstChild.textContent = fmtTime(P.pos * 1000);
+    timeLabel.textContent = P.mode === 'live' ? 'שידור חי' : fmtDateTime(P.pos * 1000);
+    timeLabel.classList.toggle('c-red', P.mode === 'live');
+    playBtn.textContent = P.mode === 'play' && !playVideo.paused ? '⏸' : '▶';
+    liveBtn.classList.toggle('on', P.mode === 'live');
+    saveLabel.textContent = P.mode === 'live' ? 'אחרונות' : 'מהקו האדום';
+  }
+
+  function drawAll() { drawBlocks(); drawHead(); }
+
+  async function loadRange() {
+    drawAll();
+    const a = Math.floor(from()), b = Math.ceil(P.to);
+    try {
+      const [rec, ev] = await Promise.all([
+        api('GET', `/cameras/${cam.id}/recordings?after=${a}&before=${b}`),
+        api('GET', `/cameras/events?camera=${encodeURIComponent(cam.id)}&after=${a}&before=${b}&limit=200`).catch(() => ({ events: [] })),
+      ]);
+      // Merge with what we have so panning doesn't lose earlier blocks.
+      const all = [...P.blocks.filter(([s, e]) => e < a || s > b), ...rec.blocks].sort((x, y) => x[0] - y[0]);
+      P.blocks = all;
+      P.events = ev.events;
+      drawAll();
+    } catch (e) {
+      status.textContent = e.status === 404 ? 'השרת לא מעודכן — אין ציר הקלטות' : 'ציר ההקלטות: ' + e.message;
+      status.className = 'small c-orange';
+    }
+  }
+
+  // ── playback ──
+  async function seekTo(t, dir = 1) {
+    t = Math.min(t, now() - 5);
+    let blk = blockAt(t);
+    if (!blk) {
+      // Not recorded here: jump to the nearest footage in the direction of travel.
+      const next = P.blocks.find(([s]) => s > t);
+      const prev = [...P.blocks].reverse().find(([, e]) => e <= t);
+      if (dir < 0 && prev) { blk = prev; t = Math.max(prev[0], prev[1] - 30); }
+      else if (next) { blk = next; t = next[0]; }
+      else if (prev) { blk = prev; t = Math.max(prev[0], prev[1] - 30); }
+      else { toast('אין הקלטות בטווח הזה', 'error'); return; }
+    }
+    P.pos = t;
+    showPlayback();
+    if (P.chunk && t >= P.chunk.start && t < P.chunk.end - 0.5 && playVideo.readyState >= 1) {
+      playVideo.currentTime = t - P.chunk.start;
+      playVideo.play().catch(() => {});
+      drawHead();
+      return;
+    }
+    const start = Math.floor(t), end = Math.min(Math.ceil(blk[1]), start + CHUNK_SEC);
+    if (end - start < 2) return seekTo(blk[1] + 1, 1);
+    P.chunk = { start, end };
+    loading.textContent = 'טוען הקלטה...';
+    loading.classList.remove('hidden');
+    playVideo.src = `${base()}/cameras/${cam.id}/export?start=${start}&end=${end}`;
+    playVideo.playbackRate = P.rate;
+    playVideo.play().catch(() => {});
+    if (!P.follow && (xOf(t) < 0 || xOf(t) > 100)) { P.to = Math.min(now(), t + P.span / 2); drawBlocks(); }
+    drawHead();
+  }
+
+  function togglePlay() {
+    if (P.mode === 'live') return seekTo(now() - 60, -1);
+    if (playVideo.paused) playVideo.play().catch(() => {}); else playVideo.pause();
+    drawHead();
+  }
+
+  playVideo.addEventListener('playing', () => { loading.classList.add('hidden'); playVideo.playbackRate = P.rate; drawHead(); });
+  playVideo.addEventListener('pause', drawHead);
+  playVideo.addEventListener('timeupdate', () => {
+    if (P.mode !== 'play' || !P.chunk || P.dragging) return;
+    P.pos = P.chunk.start + playVideo.currentTime;
+    drawHead();
+  });
+  playVideo.addEventListener('ended', () => {
+    if (P.mode !== 'play' || !P.chunk) return;
+    const nextT = P.chunk.end + 0.5;
+    if (nextT >= now() - 15 && !P.blocks.some(([s]) => s > nextT)) { showLive(); return; }   // caught up with now
+    seekTo(nextT, 1);
+  });
+  playVideo.addEventListener('error', () => {
+    if (P.mode !== 'play' || !playVideo.getAttribute('src')) return;
+    loading.textContent = 'לא ניתן לנגן את ההקלטה בנקודה הזו';
+    loading.classList.remove('hidden');
+  });
+
+  // ── dragging the red line / clicking the bar ──
+  track.addEventListener('pointerdown', (e) => {
+    P.dragging = true;
+    track.setPointerCapture(e.pointerId);
+    P.pos = tOfX(e.clientX);
+    P.follow = false;
+    drawHead();
+  });
+  track.addEventListener('pointermove', (e) => {
+    const t = tOfX(e.clientX);
+    hover.classList.remove('hidden');
+    hover.style.left = xOf(t) + '%';
+    hover.textContent = fmtTime(t * 1000) + (blockAt(t) ? '' : ' · אין הקלטה');
+    if (P.dragging) { P.pos = Math.min(t, now()); drawHead(); }
+  });
+  track.addEventListener('pointerleave', () => hover.classList.add('hidden'));
+  const endDrag = (e) => {
+    if (!P.dragging) return;
+    P.dragging = false;
+    try { track.releasePointerCapture(e.pointerId); } catch {}
+    if (P.pos >= now() - 15) showLive(); else seekTo(P.pos, -1);
+  };
+  track.addEventListener('pointerup', endDrag);
+  track.addEventListener('pointercancel', endDrag);
+
+  // ── saving ──
+  async function saveMinutes() {
+    if (downloading) return toast('שמירה אחרת עדיין רצה', 'error');
+    const min = Number(minutes.value);
+    let start, end;
+    if (P.mode === 'live') { end = Math.floor(now()) - 10; start = end - min * 60; }
+    else { start = Math.floor(P.pos); end = Math.min(start + min * 60, Math.floor(now()) - 10); }
+    downloading = true;
+    status.textContent = 'מכין את הקובץ...'; status.className = 'small muted';
+    try {
+      const r = await window.alarm.downloadRange(cam.id, start, end, `${cam.name}_${fileStamp(start * 1000)}_${min}-דקות.mp4`);
+      if (r.canceled) { status.textContent = ''; return; }
+      if (!r.ok) { status.textContent = '✖ ' + r.error; status.className = 'small c-red'; return; }
+      status.textContent = '✔ הווידאו נשמר'; status.className = 'small c-green';
+    } finally { downloading = false; }
+  }
+
+  // ── idle hiding, keys, full screen, timers ──
+  let idle;
+  const wake = () => { overlay.classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => { if (!P.dragging) overlay.classList.add('idle'); }, 4000); };
+  overlay.addEventListener('mousemove', wake);
+  bar.addEventListener('mouseenter', () => clearTimeout(idle));
+
+  const tick = setInterval(() => {
+    if (P.mode === 'live') P.pos = now();
+    if (P.follow) P.to = now();
+    drawAll();
+  }, 1000);
+  const refresh = setInterval(() => { if (P.to >= now() - 60) loadRange(); }, 30000);
+
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearTimeout(idle); clearInterval(tick); clearInterval(refresh);
+    document.removeEventListener('keydown', onKey);
+    document.removeEventListener('fullscreenchange', onFs);
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (liveBox) stopMedia(liveBox);
+    playVideo.pause(); playVideo.removeAttribute('src'); playVideo.load();
+    overlay.remove();
+  };
+  const onKey = (e) => {
+    if (e.target.tagName === 'SELECT') return;
+    if (e.key === 'Escape') close();
+    else if (e.key === ' ') { e.preventDefault(); togglePlay(); }
+    else if (e.key === 'ArrowLeft') seekTo(P.pos - (e.shiftKey ? 60 : 10), -1);
+    else if (e.key === 'ArrowRight' && P.mode === 'play') seekTo(P.pos + (e.shiftKey ? 60 : 10), 1);
+  };
+  const onFs = () => { if (!document.fullscreenElement) close(); };
+  document.addEventListener('keydown', onKey);
+  document.body.append(overlay);
+  showLive();
+  wake();
+  loadRange();
+  overlay.requestFullscreen()
+    .then(() => document.addEventListener('fullscreenchange', onFs))
+    .catch(() => {});
 }
 
-function saveSnapshot(cam) {
-  // <a download> → Electron's download flow asks where to save (key header added by main).
-  const a = h('a', { href: `${base()}/cameras/${cam.id}/snapshot?h=1440`, download: `${cam.name}_${fileStamp(Date.now())}.jpg` });
-  document.body.append(a); a.click(); a.remove();
+const fmtStep = (s) => (s >= 60 ? `${s / 60} דק׳` : `${s} שנ׳`);
+
+async function saveSnapshot(cam, status) {
+  const r = await window.alarm.downloadSnapshot(cam.id, `${cam.name}_${fileStamp(Date.now())}.jpg`);
+  if (r.canceled) return;
+  if (!r.ok) return toast('שגיאה: ' + r.error, 'error');
+  if (status) { status.textContent = '✔ התמונה נשמרה'; status.className = 'small c-green'; }
+  toast('התמונה נשמרה', 'ok');
 }
 
 // ── Recordings ──

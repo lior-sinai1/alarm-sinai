@@ -811,6 +811,28 @@ function setup(app, h) {
     await proxy(req, res, `/api/${c.id}/start/${start}/end/${end}/clip.mp4`, { timeout: 600000 });
   }));
 
+  // Which stretches of time have footage (for the desktop timeline). Frigate stores ~10 s
+  // segments; adjacent ones are merged into blocks [[start, end], ...] (unix seconds).
+  r.get('/:id/recordings', wrap(async (req, res) => {
+    const c = findCam(req.params.id);
+    if (!c) return res.status(404).json({ ok: false, error: 'not found' });
+    const after = Number(req.query.after), before = Number(req.query.before);
+    if (!(after > 0) || !(before > after)) fail('after/before: unix seconds, before > after');
+    if (before - after > 3 * 86400) fail('up to 3 days per request');
+    const segs = await frigateJson('GET', `/api/${c.id}/recordings?after=${Math.floor(after)}&before=${Math.ceil(before)}`);
+    const sorted = (Array.isArray(segs) ? segs : [])
+      .map((s) => [Number(s.start_time), Number(s.end_time)])
+      .filter(([s, e]) => e > s)
+      .sort((a, b) => a[0] - b[0]);
+    const blocks = [];
+    for (const [s, e] of sorted) {
+      const last = blocks[blocks.length - 1];
+      if (last && s - last[1] <= 2) last[1] = Math.max(last[1], e);
+      else blocks.push([s, e]);
+    }
+    res.json({ ok: true, blocks: blocks.map(([s, e]) => [Math.round(s * 10) / 10, Math.round(e * 10) / 10]) });
+  }));
+
   // Live fMP4 from go2rtc (inside Frigate). ?quality=sub for the grid / slow links.
   r.get('/:id/live', wrap(async (req, res) => {
     const c = findCam(req.params.id);

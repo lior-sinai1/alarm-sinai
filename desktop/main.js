@@ -266,6 +266,24 @@ function registerIpc() {
     }
   });
 
+  // Current full-resolution picture of a camera.
+  ipcMain.handle('download:snapshot', async (_e, { cameraId, fileName }) => {
+    if (!/^[\w-]{1,64}$/.test(String(cameraId))) return { ok: false, error: 'bad camera' };
+    const r = await dialog.showSaveDialog(win, {
+      title: 'שמירת תמונה',
+      defaultPath: path.join(config.saveDir || app.getPath('pictures'), safeName(fileName)),
+      filters: [{ name: 'תמונה JPG', extensions: ['jpg'] }],
+    });
+    if (r.canceled || !r.filePath) return { ok: false, canceled: true };
+    config.saveDir = path.dirname(r.filePath); saveConfig();
+    try {
+      await downloadTo(`/cameras/${cameraId}/snapshot?h=1440`, r.filePath);
+      return { ok: true, file: r.filePath };
+    } catch (e) {
+      return { ok: false, error: friendlyError(e) };
+    }
+  });
+
   ipcMain.handle('shell:show', (_e, p) => {
     if (typeof p === 'string' && fs.existsSync(p)) shell.showItemInFolder(p);
   });
