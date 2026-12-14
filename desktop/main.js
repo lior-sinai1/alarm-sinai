@@ -14,10 +14,18 @@ const fsp = require('fs/promises');
 const path = require('path');
 const { once } = require('events');
 
+const crypto = require('crypto');
+
 const CONFIG_FILE = () => path.join(app.getPath('userData'), 'config.json');
 
+// config.auth = { user, salt, check } once a login is set up. Then config.keyEnc is
+// DPAPI( AES-GCM(apiKey, scrypt(password)) ) and keyV = 2: the key is only usable after
+// logging in. Before that (keyV missing) keyEnc is plain DPAPI(apiKey) from older versions.
 let config = { serverUrl: '', keyEnc: '', saveDir: '' };
 let apiKey = '';
+let legacyKey = '';      // key from a version without login, re-wrapped at setup
+let derivedKey = null;   // from the password, kept only while unlocked
+let unlocked = false;
 let win = null;
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -26,10 +34,63 @@ function loadConfig() {
     config = { ...config, ...JSON.parse(fs.readFileSync(CONFIG_FILE(), 'utf8')) };
   } catch (_) { /* first run */ }
   apiKey = '';
-  if (config.keyEnc && safeStorage.isEncryptionAvailable()) {
-    try { apiKey = safeStorage.decryptString(Buffer.from(config.keyEnc, 'base64')); }
+  if (config.keyEnc && !config.auth && config.keyV !== 2 && safeStorage.isEncryptionAvailable()) {
+    try { legacyKey = safeStorage.decryptString(Buffer.from(config.keyEnc, 'base64')); }
     catch (e) { console.error('stored key unreadable:', e.message); }
   }
+}
+
+// ─── Login (username + password) ─────────────────────────────────────────────
+const SCRYPT = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const derive = (password, salt) => new Promise((resolve, reject) =>
+  crypto.scrypt(String(password), Buffer.from(salt, 'base64'), 32, SCRYPT, (e, k) => (e ? reject(e) : resolve(k))));
+
+function seal(key, text) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const ct = Buffer.concat([c.update(String(text), 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), ct]).toString('base64');
+}
+function unseal(key, blob) {            // throws when the key (password) is wrong
+  const b = Buffer.from(blob, 'base64');
+  const d = crypto.createDecipheriv('aes-256-gcm', key, b.subarray(0, 12));
+  d.setAuthTag(b.subarray(12, 28));
+  return Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8');
+}
+
+// Stores the API key under the current login (and DPAPI on top).
+function storeKey(key) {
+  config.keyEnc = safeStorage.encryptString(seal(derivedKey, key)).toString('base64');
+  config.keyV = 2;
+}
+
+const normUser = (u) => String(u || '').trim().toLowerCase();
+let failures = 0, lockedUntil = 0;
+
+async function setCredentials(user, password) {
+  user = String(user || '').trim();
+  if (!user || user.length > 40) return { ok: false, error: 'שם משתמש: 1-40 תווים' };
+  if (String(password || '').length < 6) return { ok: false, error: 'סיסמה: לפחות 6 תווים' };
+  if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'הצפנת Windows לא זמינה' };
+  const salt = crypto.randomBytes(16).toString('base64');
+  derivedKey = await derive(password, salt);
+  config.auth = { user, salt, check: seal(derivedKey, 'alarm-sinai') };
+  const key = apiKey || legacyKey;
+  if (key) storeKey(key); else { config.keyEnc = ''; delete config.keyV; }
+  apiKey = key; legacyKey = '';
+  unlocked = true;
+  saveConfig();
+  return { ok: true };
+}
+
+async function checkPassword(user, password) {
+  const a = config.auth;
+  if (!a) return false;
+  try {
+    const k = await derive(password, a.salt);
+    if (unseal(k, a.check) !== 'alarm-sinai' || normUser(user) !== normUser(a.user)) return false;
+    return k;
+  } catch { return false; }
 }
 
 function saveConfig() {
@@ -142,14 +203,65 @@ const progress = (data) => win?.webContents.send('download:progress', data);
 
 // ─── IPC ─────────────────────────────────────────────────────────────────────
 function registerIpc() {
-  ipcMain.handle('config:get', () => ({
+  // Everything except the login calls needs an unlocked app.
+  const OPEN = new Set(['auth:state', 'auth:setup', 'auth:login', 'auth:reset']);
+  const LOCKED = { ok: false, status: 401, locked: true, error: 'נעול — צריך להתחבר', data: { error: 'נעול — צריך להתחבר' } };
+  const handle = (ch, fn) => ipcMain.handle(ch, (e, ...a) => (OPEN.has(ch) || unlocked ? fn(e, ...a) : LOCKED));
+
+  handle('auth:state', () => ({ authSet: !!config.auth, unlocked, version: app.getVersion() }));
+
+  // First time (or after a reset): create the login. Keeps an existing API key.
+  handle('auth:setup', async (_e, { user, password }) => {
+    if (config.auth) return { ok: false, error: 'כבר הוגדר משתמש' };
+    return setCredentials(user, password);
+  });
+
+  handle('auth:login', async (_e, { user, password }) => {
+    if (!config.auth) return { ok: false, error: 'לא הוגדר משתמש' };
+    if (Date.now() < lockedUntil) return { ok: false, error: `יותר מדי ניסיונות — נסה שוב בעוד ${Math.ceil((lockedUntil - Date.now()) / 1000)} שניות` };
+    const k = await checkPassword(user, password);
+    if (!k) {
+      failures++;
+      if (failures >= 5) { lockedUntil = Date.now() + 30000 * 2 ** Math.min(failures - 5, 5); }
+      return { ok: false, error: 'שם משתמש או סיסמה שגויים' };
+    }
+    failures = 0;
+    derivedKey = k;
+    apiKey = '';
+    if (config.keyEnc && config.keyV === 2) {
+      try { apiKey = unseal(k, safeStorage.decryptString(Buffer.from(config.keyEnc, 'base64'))); }
+      catch (e) { console.error('stored key unreadable:', e.message); }
+    }
+    unlocked = true;
+    return { ok: true };
+  });
+
+  handle('auth:logout', () => { apiKey = ''; derivedKey = null; unlocked = false; return { ok: true }; });
+
+  // Forgotten password: removes the login and the stored API key (it can't be read without it).
+  handle('auth:reset', () => {
+    delete config.auth; delete config.keyV;
+    config.keyEnc = '';
+    apiKey = ''; legacyKey = ''; derivedKey = null; unlocked = false;
+    saveConfig();
+    return { ok: true };
+  });
+
+  handle('auth:change', async (_e, { oldPassword, user, password }) => {
+    if (!await checkPassword(config.auth?.user, oldPassword)) return { ok: false, error: 'הסיסמה הנוכחית שגויה' };
+    delete config.auth;
+    return setCredentials(user, password);
+  });
+
+  handle('config:get', () => ({
     serverUrl: config.serverUrl,
     hasKey: !!apiKey,
+    user: config.auth?.user || '',
     encryption: safeStorage.isEncryptionAvailable(),
     version: app.getVersion(),
   }));
 
-  ipcMain.handle('config:set', async (_e, { serverUrl, apiKey: newKey }) => {
+  handle('config:set', async (_e, { serverUrl, apiKey: newKey }) => {
     let url;
     try { url = normalizeUrl(serverUrl); } catch { return { ok: false, error: 'כתובת לא תקינה' }; }
     if (!url) return { ok: false, error: 'צריך כתובת שרת' };
@@ -157,7 +269,7 @@ function registerIpc() {
     if (newKey) {
       if (!safeStorage.isEncryptionAvailable()) return { ok: false, error: 'הצפנת Windows לא זמינה — לא ניתן לשמור את המפתח' };
       apiKey = String(newKey).trim();
-      config.keyEnc = safeStorage.encryptString(apiKey).toString('base64');
+      storeKey(apiKey);
     }
     saveConfig();
     // Test: /health needs no key, /status does.
@@ -176,7 +288,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('api', async (_e, { method = 'GET', path: p, body }) => {
+  handle('api', async (_e, { method = 'GET', path: p, body }) => {
     if (typeof p !== 'string' || !p.startsWith('/') || p.includes('..')) return { ok: false, status: 0, data: { error: 'bad path' } };
     if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) return { ok: false, status: 0, data: { error: 'bad method' } };
     try { return await call(method, p, body); }
@@ -184,7 +296,7 @@ function registerIpc() {
   });
 
   // Picks an image and registers it as a face of `name`.
-  ipcMain.handle('faces:add', async (_e, { name }) => {
+  handle('faces:add', async (_e, { name }) => {
     const r = await dialog.showOpenDialog(win, {
       title: `תמונת פנים — ${name}`,
       filters: [{ name: 'תמונות', extensions: ['jpg', 'jpeg', 'png'] }],
@@ -201,7 +313,7 @@ function registerIpc() {
   });
 
   // items: [{ eventId, fileName }]. One item → "save as"; several → pick a folder.
-  ipcMain.handle('download:clips', async (_e, { items }) => {
+  handle('download:clips', async (_e, { items }) => {
     if (!Array.isArray(items) || !items.length) return { ok: false, error: 'לא נבחרו הקלטות' };
     for (const it of items) if (!/^[\w.-]{1,64}$/.test(String(it.eventId))) return { ok: false, error: 'bad id' };
 
@@ -244,7 +356,7 @@ function registerIpc() {
   });
 
   // A stretch of recording by time (needs the /cameras/:id/export route on the server).
-  ipcMain.handle('download:range', async (_e, { cameraId, start, end, fileName }) => {
+  handle('download:range', async (_e, { cameraId, start, end, fileName }) => {
     if (!/^[\w-]{1,64}$/.test(String(cameraId))) return { ok: false, error: 'bad camera' };
     if (!Number.isInteger(start) || !Number.isInteger(end) || end <= start) return { ok: false, error: 'טווח שעות לא תקין' };
     const r = await dialog.showSaveDialog(win, {
@@ -267,7 +379,7 @@ function registerIpc() {
   });
 
   // Current full-resolution picture of a camera.
-  ipcMain.handle('download:snapshot', async (_e, { cameraId, fileName }) => {
+  handle('download:snapshot', async (_e, { cameraId, fileName }) => {
     if (!/^[\w-]{1,64}$/.test(String(cameraId))) return { ok: false, error: 'bad camera' };
     const r = await dialog.showSaveDialog(win, {
       title: 'שמירת תמונה',
@@ -284,7 +396,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('shell:show', (_e, p) => {
+  handle('shell:show', (_e, p) => {
     if (typeof p === 'string' && fs.existsSync(p)) shell.showItemInFolder(p);
   });
 }

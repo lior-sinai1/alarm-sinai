@@ -34,6 +34,15 @@ h3 { font-size: 16px; margin: 18px 0 8px; }
 .row.space { justify-content: space-between; }
 .grow { flex: 1; }
 
+/* ── Login ── */
+.login { position: fixed; inset: 0; z-index: 45; background: var(--bg); display: flex; align-items: center; justify-content: center; }
+.login-box { width: 360px; background: var(--surface); border-radius: 16px; padding: 28px; display: flex; flex-direction: column; gap: 6px; }
+.login-box h1 { text-align: center; font-size: 26px; margin-bottom: 6px; }
+.login-box label { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; }
+.login-box input { width: 100%; }
+.login-box .btn { margin-top: 6px; padding: 10px; font-size: 16px; }
+.login-box .linkbtn { color: var(--muted); align-self: center; }
+
 /* ── Top bar ── */
 .topbar {
   display: flex; align-items: center; gap: 20px;

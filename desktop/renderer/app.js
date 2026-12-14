@@ -345,6 +345,7 @@ function renderSettings() {
   $('cfg-key').placeholder = S.cfg.hasKey ? 'שמור — השאר ריק כדי לא לשנות' : 'הדבק את ALARM_API_KEY';
   $('cfg-key-note').textContent = S.cfg.encryption ? '' : '⚠ הצפנת Windows לא זמינה — לא ניתן לשמור מפתח.';
   $('app-version').textContent = 'גרסה ' + S.cfg.version;
+  $('acct-user').textContent = S.cfg.user || '';
 }
 $('cfg-save').addEventListener('click', async () => {
   const btn = $('cfg-save'), out = $('cfg-result');
@@ -573,6 +574,9 @@ function openLiveBig(cam, opts = {}) {
       h('div', { class: 'tl-wrap' }, track, ticksLayer)));
 
   const overlay = h('div', { class: 'fullscreen' }, stage, bar);
+  // A click on the picture itself leaves full screen (back to where you were).
+  stage.addEventListener('click', () => close());
+  stage.title = 'לחיצה — יציאה ממסך מלא';
 
   // ── helpers ──
   const from = () => P.to - P.span;
@@ -1337,11 +1341,84 @@ function zoneEditor(cam, initial, onDone) {
   ], { wide: true, onClose: () => window.removeEventListener('resize', onResize) });
 }
 
+// ─── Login ───────────────────────────────────────────────────────────────────
+let loginMode = 'login';   // 'login' | 'setup'
+
+function showLogin(authSet) {
+  loginMode = authSet ? 'login' : 'setup';
+  $('login').classList.remove('hidden');
+  $('login-intro').textContent = authSet ? '' : 'הגדרה ראשונה: בחר שם משתמש וסיסמה. הם יידרשו בכל כניסה לתוכנה.';
+  $('login-btn').textContent = authSet ? 'כניסה' : 'יצירת משתמש';
+  $('login-pass2-row').classList.toggle('hidden', authSet);
+  $('login-forgot').classList.toggle('hidden', !authSet);
+  $('login-error').textContent = '';
+  $('login-pass').value = ''; $('login-pass2').value = '';
+  ($('login-user').value ? $('login-pass') : $('login-user')).focus();
+}
+
+$('login-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const user = $('login-user').value.trim(), pass = $('login-pass').value;
+  const err = $('login-error');
+  if (loginMode === 'setup') {
+    if (pass.length < 6) { err.textContent = 'סיסמה: לפחות 6 תווים'; return; }
+    if (pass !== $('login-pass2').value) { err.textContent = 'הסיסמאות לא זהות'; return; }
+  }
+  $('login-btn').disabled = true; err.textContent = '';
+  const r = loginMode === 'setup' ? await window.alarm.authSetup(user, pass) : await window.alarm.login(user, pass);
+  $('login-btn').disabled = false;
+  if (!r.ok) { err.textContent = r.error; $('login-pass').select(); return; }
+  $('login').classList.add('hidden');
+  $('login-pass').value = ''; $('login-pass2').value = '';
+  startApp();
+});
+
+$('login-forgot').addEventListener('click', async () => {
+  if (!await confirmBox('לאפס את המשתמש?', 'שם המשתמש והסיסמה יימחקו, וגם מפתח ה-API השמור (אי אפשר לקרוא אותו בלי הסיסמה). אחרי האיפוס תיצור משתמש חדש ותזין את מפתח ה-API מחדש בהגדרות.', 'איפוס')) return;
+  await window.alarm.authReset();
+  $('login-user').value = '';
+  showLogin(false);
+});
+
+// Lock: forget the key in the main process and cover everything with the login.
+// (Polling keeps running and simply fails until the next login.)
+$('lock-btn').addEventListener('click', async () => {
+  await window.alarm.logout();
+  stopLive();
+  for (const o of document.querySelectorAll('.fullscreen')) { stopMedia(o); o.remove(); }
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  $('modal-root').replaceChildren();
+  $('login-user').value = S.cfg?.user || '';
+  showLogin(true);
+});
+
+$('acct-save').addEventListener('click', async () => {
+  const out = $('acct-result');
+  const user = $('acct-user-new').value.trim() || S.cfg.user, pass = $('acct-pass').value;
+  if (pass.length < 6) { out.textContent = '✖ סיסמה חדשה: לפחות 6 תווים'; out.className = 'small c-red'; return; }
+  if (pass !== $('acct-pass2').value) { out.textContent = '✖ הסיסמאות החדשות לא זהות'; out.className = 'small c-red'; return; }
+  const r = await window.alarm.authChange($('acct-old').value, user, pass);
+  if (!r.ok) { out.textContent = '✖ ' + r.error; out.className = 'small c-red'; return; }
+  for (const id of ['acct-old', 'acct-user-new', 'acct-pass', 'acct-pass2']) $(id).value = '';
+  S.cfg = await window.alarm.getConfig();
+  renderSettings();
+  out.textContent = '✔ נשמר'; out.className = 'small c-green';
+});
+
 // ─── Start ───────────────────────────────────────────────────────────────────
-(async () => {
+let started = false;
+async function startApp() {
+  if (started) return;
+  started = true;
   S.cfg = await window.alarm.getConfig();
   renderSettings();
   renderControl();
   if (!S.cfg.serverUrl || !S.cfg.hasKey) showView('settings');
   pollLoop();
+}
+
+(async () => {
+  const st = await window.alarm.authState();
+  if (st.unlocked) { $('login').classList.add('hidden'); startApp(); }
+  else showLogin(st.authSet);
 })();

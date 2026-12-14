@@ -9,6 +9,20 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
+  <!-- Login: covers everything until the user is in. -->
+  <div id="login" class="login">
+    <form id="login-form" class="login-box" autocomplete="off">
+      <h1>אזעקה סיני</h1>
+      <p id="login-intro" class="muted"></p>
+      <label>שם משתמש <input id="login-user" type="text" maxlength="40" required></label>
+      <label>סיסמה <input id="login-pass" type="password" required></label>
+      <label id="login-pass2-row" class="hidden">אימות סיסמה <input id="login-pass2" type="password"></label>
+      <p id="login-error" class="small c-red"></p>
+      <button id="login-btn" class="btn primary" type="submit"></button>
+      <button id="login-forgot" class="linkbtn small hidden" type="button">שכחתי סיסמה</button>
+    </form>
+  </div>
+
   <header class="topbar">
     <h1>אזעקה סיני</h1>
     <nav id="nav">
@@ -23,6 +37,7 @@
       <span id="conn-dot" class="dot"></span>
       <span id="conn-text">מתחבר...</span>
       <span id="conn-detail" class="muted small"></span>
+      <button id="lock-btn" class="btn small" title="נעילה — חזרה למסך הכניסה">🔒 נעילה</button>
     </div>
   </header>
 
@@ -125,6 +140,18 @@
           <div class="row">
             <button id="cfg-save" class="btn primary">שמירה ובדיקה</button>
             <span id="cfg-result" class="small"></span>
+          </div>
+        </div>
+        <h2>חשבון</h2>
+        <div class="card form">
+          <p class="muted small">משתמש נוכחי: <b id="acct-user"></b></p>
+          <label>סיסמה נוכחית <input id="acct-old" type="password"></label>
+          <label>שם משתמש חדש <input id="acct-user-new" type="text" maxlength="40"></label>
+          <label>סיסמה חדשה (לפחות 6 תווים) <input id="acct-pass" type="password"></label>
+          <label>אימות סיסמה חדשה <input id="acct-pass2" type="password"></label>
+          <div class="row">
+            <button id="acct-save" class="btn primary">שינוי שם משתמש / סיסמה</button>
+            <span id="acct-result" class="small"></span>
           </div>
         </div>
         <p class="muted small">המפתח נשמר מוצפן במחשב הזה (הצפנת Windows) ולא נשלח לשום מקום מלבד השרת שלך. F12 פותח כלי בדיקה.</p>
