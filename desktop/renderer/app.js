@@ -414,24 +414,42 @@ function renderCamSub() {
   ({ live: renderLive, recordings: renderRecordings, range: renderRange, camsettings: renderCamSettings })[S.camSub]();
 }
 
-const camRotation = (c) => `rotate(${(c.rotation || 0) + (c.tilt || 0)}deg)` + ((c.rotation === 90 || c.rotation === 270) ? ' scale(0.5625)' : '');
+// Rotates a camera picture to fill its box. For 90°/270° the element gets the box's
+// height as width (and the other way round) before turning, so the turned picture
+// uses the whole box instead of a fixed shrink. Re-fits when the box resizes.
+function fitRotated(box, el, cam) {
+  const rot = cam.rotation || 0, deg = rot + (cam.tilt || 0);
+  const fit = () => {
+    const W = box.clientWidth, H = box.clientHeight;
+    if (!W || !H) return;
+    const side = rot === 90 || rot === 270;
+    el.style.width = (side ? H : W) + 'px';
+    el.style.height = (side ? W : H) + 'px';
+    el.style.transform = `translate(-50%, -50%) rotate(${deg}deg)`;
+  };
+  box._ro?.disconnect();
+  box._ro = new ResizeObserver(fit);
+  box._ro.observe(box);
+  fit();
+}
 
 // A <video> for the live fMP4 stream; falls back to refreshing snapshots.
 function liveMedia(cam, quality) {
   const box = h('div', { class: 'media-box' });
-  const transform = camRotation(cam);
   const fallback = () => {
     if (box._stopped || box._fell) return;
     box._fell = true;
     clearTimeout(box._starter);
     video.pause(); video.removeAttribute('src'); video.load();
-    const img = h('img', { alt: cam.name, style: { transform } });
+    const img = h('img', { alt: cam.name });
+    fitRotated(box, img, cam);
     const tick = () => { img.src = `${base()}/cameras/${cam.id}/snapshot?h=${quality === 'sub' ? 480 : 1080}&t=${Date.now()}`; };
     tick();
     box._timer = setInterval(tick, 1500);
     box.replaceChildren(img);
   };
-  const video = h('video', { autoplay: true, muted: true, playsInline: true, style: { transform } });
+  const video = h('video', { autoplay: true, muted: true, playsInline: true });
+  fitRotated(box, video, cam);
   video.muted = true;
   video.addEventListener('error', fallback, { once: true });
   // A stream that never starts (codec not supported) → snapshots.
@@ -444,7 +462,7 @@ function liveMedia(cam, quality) {
 function stopMedia(root) {
   for (const el of [root, ...root.querySelectorAll('.media-box')]) {
     el._stopped = true;
-    clearInterval(el._timer); clearTimeout(el._starter);
+    clearInterval(el._timer); clearTimeout(el._starter); el._ro?.disconnect();
   }
   for (const v of root.querySelectorAll('video')) { v.pause(); v.removeAttribute('src'); v.load(); }
 }
@@ -486,9 +504,10 @@ function openLiveBig(cam) {
   // ── media ──
   const stage = h('div', { class: 'stage' });
   let liveBox = null;
-  const playVideo = h('video', { playsInline: true, style: { transform: camRotation(cam) } });
+  const playVideo = h('video', { playsInline: true });
   playVideo.muted = true;
   const playBox = h('div', { class: 'media-box' }, playVideo);
+  fitRotated(playBox, playVideo, cam);
   const loading = h('div', { class: 'stage-msg hidden' });
   stage.append(loading);
 
@@ -751,6 +770,7 @@ function openLiveBig(cam) {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     if (liveBox) stopMedia(liveBox);
     playVideo.pause(); playVideo.removeAttribute('src'); playVideo.load();
+    playBox._ro?.disconnect();
     overlay.remove();
   };
   const onKey = (e) => {

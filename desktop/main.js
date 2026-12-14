@@ -335,8 +335,8 @@ if (!app.requestSingleInstanceLock()) {
         cb({ requestHeaders: details.requestHeaders });
       },
     );
-    // No camera / microphone / notifications etc. for the page.
-    session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+    // Only full screen (camera view); no camera / microphone / notifications etc.
+    session.defaultSession.setPermissionRequestHandler((_wc, perm, cb) => cb(perm === 'fullscreen'));
 
     registerIpc();
     createWindow();
