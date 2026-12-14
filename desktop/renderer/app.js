@@ -624,8 +624,11 @@ function openLiveBig(cam, opts = {}) {
   }, { passive: false });
 
   let drag = null;   // { x, y, zx, zy, moved } while the mouse is down on the picture
+  // Pictures must not start the browser's own image drag (it cancels our move).
+  stage.addEventListener('dragstart', (e) => e.preventDefault());
   stage.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
+    e.preventDefault();
     drag = { x: e.clientX, y: e.clientY, zx: Z.x, zy: Z.y, moved: false };
     try { stage.setPointerCapture(e.pointerId); } catch {}
   });
