@@ -38,7 +38,13 @@ function saveConfig() {
 }
 
 function normalizeUrl(u) {
-  u = String(u || '').trim().replace(/\/+$/, '');
+  // Copying from Hebrew (RTL) text can drag in invisible direction marks, sometimes as
+  // literal "u200E" text — strip both, plus any whitespace.
+  u = String(u || '')
+    .replace(/[​-‏‪-‮⁦-⁩﻿]/g, '')
+    .replace(/\\?u20(0[b-f]|2[a-e]|6[6-9])/gi, '')
+    .replace(/\s+/g, '')
+    .replace(/\/+$/, '');
   if (!u) return '';
   if (!/^https?:\/\//i.test(u)) u = 'http://' + u;
   const parsed = new URL(u);                       // throws on garbage
@@ -157,6 +163,8 @@ function registerIpc() {
     // Test: /health needs no key, /status does.
     try {
       const h = await call('GET', '/health', undefined, { timeout: 8000 });
+      // /health is the one route without a key, so 401/404 here means a wrong path in the URL.
+      if (h.status === 401 || h.status === 404) return { ok: false, error: `הכתובת לא נכונה — צריך רק http://כתובת:3000 בלי שום דבר אחריה (השרת ענה ${h.status})` };
       if (!h.ok) return { ok: false, error: `השרת ענה ${h.status}` };
       const s = await call('GET', '/status', undefined, { timeout: 8000 });
       if (s.status === 401) return { ok: false, error: 'מפתח ה-API שגוי' };
