@@ -571,6 +571,8 @@ function openLiveBig(cam, opts = {}) {
   const hover = h('div', { class: 'tl-hover hidden' });
   track.append(blocksLayer, eventsLayer, head, hover);
   const spanBtns = SPANS.map(([s, label]) => h('button', { class: 'btn small', text: label, onclick: () => { P.span = s; recenter(); loadRange(); } }));
+  // Opened from a recording: the strip shows only that recording; this button returns to it.
+  const clipBtn = h('button', { class: 'btn small hidden', text: 'ההקלטה', title: 'הסרגל מציג רק את זמן ההקלטה', onclick: () => { clipView(); loadRange(); } });
   const pan = (dir) => { P.follow = false; P.to = Math.min(now(), P.to + dir * P.span / 2); loadRange(); };
 
   const bar = h('div', { class: 'full-bar' },
@@ -593,7 +595,7 @@ function openLiveBig(cam, opts = {}) {
       h('div', { class: 'tl-nav' },
         h('button', { class: 'btn small', text: '‹ אחורה', onclick: () => pan(-1) }),
         h('button', { class: 'btn small', text: 'קדימה ›', onclick: () => pan(1) }),
-        ...spanBtns),
+        clipBtn, ...spanBtns),
       h('div', { class: 'tl-wrap' }, track, ticksLayer)));
 
   const overlay = h('div', { class: 'fullscreen' }, stage, bar);
@@ -678,17 +680,21 @@ function openLiveBig(cam, opts = {}) {
         onpointerdown: (ev) => { ev.stopPropagation(); seekTo(e.startTime - 3, 1); },
       })));
     // Tick labels
-    const stepSec = P.span <= 3600 ? 600 : P.span <= 6 * 3600 ? 3600 : 2 * 3600;
+    // About 6-8 labels whatever the span (seconds for a short recording, hours for a day).
+    const STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600];
+    const stepSec = STEPS.find((x) => P.span / x <= 8) || 21600;
     const ticks = [];
     const first = Math.ceil(from() / stepSec) * stepSec;
     for (let t = first; t <= P.to; t += stepSec) {
       const d = new Date(t * 1000);
-      const label = d.getHours() === 0 && d.getMinutes() === 0
-        ? `${pad(d.getDate())}/${pad(d.getMonth() + 1)}` : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      const label = stepSec < 60 ? fmtTime(t * 1000)
+        : d.getHours() === 0 && d.getMinutes() === 0 ? `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`
+        : `${pad(d.getHours())}:${pad(d.getMinutes())}`;
       ticks.push(h('span', { class: 'tl-tick', style: { left: xOf(t) + '%' }, text: label }));
     }
     ticksLayer.replaceChildren(...ticks);
-    spanBtns.forEach((b, i) => b.classList.toggle('primary', SPANS[i][0] === P.span));
+    spanBtns.forEach((b, i) => b.classList.toggle('primary', !clipActive() && SPANS[i][0] === P.span));
+    clipBtn.classList.toggle('primary', clipActive());
   }
 
   function drawHead() {
@@ -696,6 +702,8 @@ function openLiveBig(cam, opts = {}) {
     head.classList.toggle('hidden', x < 0 || x > 100);
     head.style.left = Math.min(100, Math.max(0, x)) + '%';
     head.firstChild.textContent = fmtTime(P.pos * 1000);
+    // Keep the time label inside the strip at its edges.
+    head.firstChild.style.transform = `translate(${x < 4 ? '-10%' : x > 96 ? '-90%' : '-50%'}, -6px)`;
     timeLabel.textContent = P.mode === 'live' ? 'שידור חי' : fmtDateTime(P.pos * 1000);
     timeLabel.classList.toggle('c-red', P.mode === 'live');
     playBtn.textContent = P.mode === 'play' && !playVideo.paused ? '⏸' : '▶';
@@ -724,9 +732,22 @@ function openLiveBig(cam, opts = {}) {
       status.className = 'small c-orange';
     }
   }
-  const extraBlocks = opts.event?.endTime ? [[opts.event.startTime, opts.event.endTime]] : [];
-  if (opts.at) {
-    // Open on the recording: one hour around it, not following "now".
+  // The recording's own time (a little before/after the detection), when opened from one.
+  const ev = opts.event;
+  P.clip = ev ? [ev.startTime - 3, Math.min(now() - 5, (ev.endTime || ev.startTime + 60) + 2)] : null;
+  const extraBlocks = P.clip && ev.endTime ? [P.clip.slice()] : [];
+  function clipView() {
+    P.follow = false;
+    P.span = Math.max(5, P.clip[1] - P.clip[0]);
+    P.to = P.clip[0] + P.span;
+    drawAll();
+  }
+  function clipActive() {
+    return !!P.clip && Math.abs(P.to - P.clip[1]) < 1 && Math.abs(P.span - (P.clip[1] - P.clip[0])) < 1;
+  }
+  if (P.clip) { clipBtn.classList.remove('hidden'); P.pos = opts.at; clipView(); }
+  else if (opts.at) {
+    // Open at a time: one hour around it, not following "now".
     P.span = 3600;
     P.follow = false;
     P.pos = opts.at;
@@ -736,6 +757,8 @@ function openLiveBig(cam, opts = {}) {
   // ── playback ──
   async function seekTo(t, dir = 1) {
     t = Math.min(t, now() - 5);
+    // While the strip shows only the recording, stay inside it.
+    if (clipActive()) t = Math.min(Math.max(t, P.clip[0]), P.clip[1] - 1);
     let blk = blockAt(t);
     if (!blk) {
       // Not recorded here: jump to the nearest footage in the direction of travel.
@@ -754,7 +777,9 @@ function openLiveBig(cam, opts = {}) {
       drawHead();
       return;
     }
-    const start = Math.floor(t), end = Math.min(Math.ceil(blk[1]), start + CHUNK_SEC);
+    const start = Math.floor(t);
+    let end = Math.min(Math.ceil(blk[1]), start + CHUNK_SEC);
+    if (clipActive()) end = Math.min(end, Math.ceil(P.clip[1]));
     if (end - start < 2) return seekTo(blk[1] + 1, 1);
     P.chunk = { start, end };
     loading.textContent = 'טוען הקלטה...';
@@ -781,6 +806,8 @@ function openLiveBig(cam, opts = {}) {
   });
   playVideo.addEventListener('ended', () => {
     if (P.mode !== 'play' || !P.chunk) return;
+    // End of the recording: stop there (▶ plays it again).
+    if (clipActive() && P.chunk.end >= P.clip[1] - 1) { P.pos = P.clip[1]; drawHead(); return; }
     const nextT = P.chunk.end + 0.5;
     if (nextT >= now() - 15 && !P.blocks.some(([s]) => s > nextT)) { showLive(); return; }   // caught up with now
     seekTo(nextT, 1);
