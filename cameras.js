@@ -336,7 +336,32 @@ async function refreshVersion() {
 }
 const facesAvailable = () => frigateVersion !== null && supportsFaces(frigateVersion);
 
-// JSON is valid YAML, so the generated config is sent as JSON text.
+// Block-style YAML with every string double-quoted. (Do not send JSON: Frigate keeps
+// the flow style when it writes go2rtc.yaml and drops the quotes, and go2rtc then
+// cannot parse RTSP URLs containing ':' '?' '&' inside [ ].)
+function yamlLines(v, ind) {
+  const isObj = (x) => x !== null && typeof x === 'object';
+  const nonEmpty = (x) => isObj(x) && (Array.isArray(x) ? x.length > 0 : Object.keys(x).length > 0);
+  const scalar = (x) => (isObj(x) ? (Array.isArray(x) ? '[]' : '{}')
+    : typeof x === 'string' ? JSON.stringify(x) : x === null ? 'null' : String(x));
+  const out = [];
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      if (nonEmpty(x)) {
+        const sub = yamlLines(x, ind + '  ');
+        out.push(`${ind}- ${sub[0].trimStart()}`, ...sub.slice(1));
+      } else out.push(`${ind}- ${scalar(x)}`);
+    }
+  } else {
+    for (const [k, x] of Object.entries(v)) {
+      if (nonEmpty(x)) out.push(`${ind}${k}:`, ...yamlLines(x, ind + '  '));
+      else out.push(`${ind}${k}: ${scalar(x)}`);
+    }
+  }
+  return out;
+}
+const toYaml = (v) => yamlLines(v, '').join('\n') + '\n';
+
 // Older Frigate rejects unknown keys, so face settings are only written when supported.
 function buildFrigateConfig(version) {
   const v017 = minorOf(version) >= 17;
@@ -394,7 +419,7 @@ function buildFrigateConfig(version) {
 
 async function applyFrigateConfig() {
   const version = await refreshVersion();
-  const body = Buffer.from(JSON.stringify(buildFrigateConfig(version), null, 2));
+  const body = Buffer.from(toYaml(buildFrigateConfig(version)));
   const res = await frigateRequest('POST', '/api/config/save?save_option=restart', {
     headers: { 'Content-Type': 'text/plain', 'Content-Length': body.length }, body, timeout: 60000,
   });
@@ -771,4 +796,4 @@ function setup(app, h) {
 
 module.exports = { setup, onStatus, recentlyRaisedSiren,
   // exported for tests
-  _internal: { validateCamera, validateGlobal, scheduleActive, lineToPolygon, buildFrigateConfig, supportsFaces, setSettings: (s) => { settings = s; } } };
+  _internal: { toYaml, validateCamera, validateGlobal, scheduleActive, lineToPolygon, buildFrigateConfig, supportsFaces, setSettings: (s) => { settings = s; } } };
