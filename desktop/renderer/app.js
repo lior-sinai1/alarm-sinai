@@ -324,7 +324,7 @@ async function loadHistory() {
       h('div', { class: 'body' },
         h('div', { class: 'title', text: e.title }),
         h('div', { class: 'muted', text: e.body }),
-        e.eventId && h('button', { class: 'btn small', style: { marginTop: '6px' }, text: 'צפייה בהקלטה', onclick: () => openClip({ id: e.eventId, cameraName: e.cameraName || '', startTime: e.ts / 1000, endTime: e.ts / 1000, label: 'person' }) })),
+        e.eventId && h('button', { class: 'btn small', style: { marginTop: '6px' }, text: 'צפייה בהקלטה', onclick: () => openClip({ id: e.eventId, cameraId: e.cameraId, cameraName: e.cameraName || '', startTime: e.ts / 1000 - 10, endTime: null, label: 'person' }) })),
       h('span', { class: 'time', text: fmtDateTime(e.ts) }))));
   } catch (e) {
     list.replaceChildren(h('p', { class: 'c-orange', text: e.status === 404
@@ -487,7 +487,10 @@ function renderLive() {
 const CHUNK_SEC = 300;
 const SPANS = [[3600, 'שעה'], [6 * 3600, '6 שעות'], [24 * 3600, '24 שעות']];
 
-function openLiveBig(cam) {
+// opts.at: open in playback at this time (unix s) instead of live.
+// opts.event: a recording to always be playable (its time span counts as footage even
+// when the server has no /recordings route yet).
+function openLiveBig(cam, opts = {}) {
   const P = {
     mode: 'live',          // 'live' | 'play'
     pos: Date.now() / 1000,
@@ -637,14 +640,23 @@ function openLiveBig(cam) {
         api('GET', `/cameras/events?camera=${encodeURIComponent(cam.id)}&after=${a}&before=${b}&limit=200`).catch(() => ({ events: [] })),
       ]);
       // Merge with what we have so panning doesn't lose earlier blocks.
-      const all = [...P.blocks.filter(([s, e]) => e < a || s > b), ...rec.blocks].sort((x, y) => x[0] - y[0]);
-      P.blocks = all;
+      P.blocks = mergeBlocks([...P.blocks.filter(([s, e]) => e < a || s > b), ...rec.blocks, ...extraBlocks]);
       P.events = ev.events;
       drawAll();
     } catch (e) {
+      P.blocks = mergeBlocks([...P.blocks, ...extraBlocks]);
+      drawAll();
       status.textContent = e.status === 404 ? 'השרת לא מעודכן — אין ציר הקלטות' : 'ציר ההקלטות: ' + e.message;
       status.className = 'small c-orange';
     }
+  }
+  const extraBlocks = opts.event?.endTime ? [[opts.event.startTime, opts.event.endTime]] : [];
+  if (opts.at) {
+    // Open on the recording: one hour around it, not following "now".
+    P.span = 3600;
+    P.follow = false;
+    P.pos = opts.at;
+    P.to = Math.min(now(), opts.at + P.span / 2);
   }
 
   // ── playback ──
@@ -783,9 +795,15 @@ function openLiveBig(cam) {
   const onFs = () => { if (!document.fullscreenElement) close(); };
   document.addEventListener('keydown', onKey);
   document.body.append(overlay);
-  showLive();
   wake();
-  loadRange();
+  if (opts.at) {
+    loading.textContent = 'טוען הקלטה...';
+    loading.classList.remove('hidden');
+    loadRange().then(() => seekTo(opts.at, 1));
+  } else {
+    showLive();
+    loadRange();
+  }
   overlay.requestFullscreen()
     .then(() => document.addEventListener('fullscreenchange', onFs))
     .catch(() => {});
@@ -802,6 +820,27 @@ async function saveSnapshot(cam, status) {
 }
 
 // ── Recordings ──
+// Sorted, overlapping/adjacent [start, end] blocks merged.
+function mergeBlocks(list) {
+  const out = [];
+  for (const [s, e] of [...list].sort((x, y) => x[0] - y[0])) {
+    const last = out[out.length - 1];
+    if (last && s - last[1] <= 2) last[1] = Math.max(last[1], e);
+    else out.push([s, e]);
+  }
+  return out;
+}
+
+// Thumbnail turned like the camera's live view (fitted once it is in the page).
+function rotatedImg(src, cameraId) {
+  const box = h('div', { class: 'thumb-box' });
+  const img = h('img', { loading: 'lazy', src, alt: '' });
+  box.append(img);
+  const cam = S.cams?.cameras.find((c) => c.id === cameraId);
+  if (cam && (cam.rotation || cam.tilt)) requestAnimationFrame(() => fitRotated(box, img, cam));
+  else img.classList.add('plain');
+  return box;
+}
 const R = { events: [], selected: new Set(), camera: '', date: isoDate(new Date()) };
 
 function clipFileName(e) {
@@ -881,7 +920,7 @@ function renderEventGrid() {
     const dur = finished ? Math.round(e.endTime - e.startTime) : null;
     const card = h('div', { class: 'rec-card' + (R.selected.has(e.id) ? ' selected' : '') },
       h('div', { class: 'thumb', onclick: () => openClip(e) },
-        h('img', { loading: 'lazy', src: `${base()}/cameras/events/${e.id}/thumbnail`, alt: '' }), cb),
+        rotatedImg(`${base()}/cameras/events/${e.id}/thumbnail`, e.cameraId), cb),
       h('div', { class: 'info' },
         h('div', {}, h('b', { text: fmtTime(e.startTime * 1000) }), ' · ', e.cameraName),
         h('div', { class: 'muted' }, LABELS[e.label] || e.label, e.subLabel ? ` · ${e.subLabel}` : '', dur !== null ? ` · ${dur} שנ׳` : ' · מקליט...'),
@@ -893,14 +932,13 @@ function renderEventGrid() {
   updateRecToolbar();
 }
 
-function openClip(e) {
-  const video = h('video', { controls: true, autoplay: true, style: { width: '100%', maxHeight: '70vh', background: '#000' } });
-  video.src = `${base()}/cameras/events/${e.id}/clip`;
-  modal([
-    h('h2', { text: `${e.cameraName} · ${fmtDateTime(e.startTime * 1000)}` }),
-    video,
-    h('div', { class: 'actions' }, h('button', { class: 'btn primary', text: 'שמירה למחשב', onclick: () => saveClips([e]) })),
-  ], { wide: true, onClose: () => { video.pause(); video.removeAttribute('src'); video.load(); } });
+// A recording opens in the full screen player (timeline, buttons, camera rotation),
+// a few seconds before the detection started.
+async function openClip(e) {
+  if (!S.cams) await loadCams(true);
+  const cam = S.cams?.cameras.find((c) => c.id === e.cameraId);
+  if (!cam) return toast('המצלמה של ההקלטה לא נמצאה', 'error');
+  openLiveBig(cam, { at: e.startTime - 3, event: e });
 }
 
 let downloading = false;

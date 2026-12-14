@@ -175,7 +175,9 @@ input.invalid { border-color: var(--red); }
 .rec-card { background: var(--surface); border-radius: 10px; overflow: hidden; border: 2px solid transparent; }
 .rec-card.selected { border-color: #1565c0; }
 .rec-card .thumb { aspect-ratio: 16 / 9; background: #000; position: relative; cursor: pointer; }
-.rec-card .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.rec-card .thumb-box { position: absolute; inset: 0; overflow: hidden; }
+.rec-card .thumb-box img { position: absolute; left: 50%; top: 50%; object-fit: contain; transform: translate(-50%, -50%); }
+.rec-card .thumb-box img.plain { width: 100%; height: 100%; object-fit: cover; }
 .rec-card .thumb input { position: absolute; top: 8px; right: 8px; width: 20px; height: 20px; cursor: pointer; }
 .rec-card .info { padding: 8px 10px; font-size: 13px; }
 .rec-card .info .row { justify-content: space-between; margin-top: 6px; }
