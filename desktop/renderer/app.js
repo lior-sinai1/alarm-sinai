@@ -513,7 +513,11 @@ function openLiveBig(cam, opts = {}) {
   const playBox = h('div', { class: 'media-box' }, playVideo);
   fitRotated(playBox, playVideo, cam);
   const loading = h('div', { class: 'stage-msg hidden' });
-  stage.append(loading);
+  // Preview while dragging the red line: a single recorded frame at that moment.
+  const previewImg = h('img', { alt: '' });
+  const previewBox = h('div', { class: 'media-box preview-box hidden' }, previewImg);
+  stage.append(previewBox, loading);
+  fitRotated(previewBox, previewImg, cam);
 
   const showLive = () => {
     P.mode = 'live';
@@ -522,6 +526,7 @@ function openLiveBig(cam, opts = {}) {
     playBox.remove();
     liveBox = liveMedia(cam, 'main');
     stage.prepend(liveBox);
+    previewBox.classList.add('hidden');
     loading.classList.add('hidden');
     P.follow = true;
     P.to = now();
@@ -537,8 +542,16 @@ function openLiveBig(cam, opts = {}) {
   const timeLabel = h('span', { class: 'time-label' });
   const playBtn = h('button', { class: 'btn', title: 'הפעלה / השהיה (רווח)', onclick: () => togglePlay() });
   const liveBtn = h('button', { class: 'btn live-btn', text: '● שידור חי', onclick: () => showLive() });
-  const speed = h('select', { title: 'מהירות', onchange: () => { P.rate = Number(speed.value); playVideo.playbackRate = P.rate; } },
-    [1, 2, 4, 8].map((r) => h('option', { value: r, text: `x${r}` })));
+  // Playback speed: one button per rate, the active one highlighted.
+  const RATES = [0.5, 1, 2, 4, 8, 16];
+  const setRate = (r) => {
+    P.rate = r;
+    playVideo.playbackRate = r;
+    rateBtns.forEach((b, i) => b.classList.toggle('on', RATES[i] === r));
+  };
+  const rateBtns = RATES.map((r) => h('button', { class: 'rate-btn', text: r === 0.5 ? '½x' : `${r}x`, title: `מהירות ${r}`, onclick: () => setRate(r) }));
+  const speed = h('div', { class: 'rates', dir: 'ltr', title: 'מהירות ההקרנה' }, h('span', { class: 'small muted', text: 'מהירות' }), rateBtns);
+  setRate(1);
   const status = h('span', { class: 'small' });
   const minutes = h('select', {}, [1, 5, 15, 30, 60].map((m) => h('option', { value: m, text: `${m} דק׳`, selected: m === 5 })));
   const saveLabel = h('span', { class: 'small muted' });
@@ -702,7 +715,7 @@ function openLiveBig(cam, opts = {}) {
     drawHead();
   }
 
-  playVideo.addEventListener('playing', () => { loading.classList.add('hidden'); playVideo.playbackRate = P.rate; drawHead(); });
+  playVideo.addEventListener('playing', () => { if (!P.dragging) previewBox.classList.add('hidden'); loading.classList.add('hidden'); playVideo.playbackRate = P.rate; drawHead(); });
   playVideo.addEventListener('pause', drawHead);
   playVideo.addEventListener('timeupdate', () => {
     if (P.mode !== 'play' || !P.chunk || P.dragging) return;
@@ -722,26 +735,54 @@ function openLiveBig(cam, opts = {}) {
   });
 
   // ── dragging the red line / clicking the bar ──
+  // Scrub: inside the loaded chunk move the video itself; elsewhere on footage show
+  // a frame from the server (one request at a time, always the latest position).
+  let frameBusy = false, frameWanted = null, wasPlaying = false;
+  const loadFrame = () => {
+    if (frameBusy || frameWanted === null) return;
+    frameBusy = true;
+    const t = frameWanted; frameWanted = null;
+    previewImg.src = `${base()}/cameras/${cam.id}/frame?t=${t.toFixed(1)}&h=720`;
+  };
+  const frameDone = () => { frameBusy = false; loadFrame(); };
+  previewImg.addEventListener('load', () => { previewBox.classList.remove('hidden'); frameDone(); });
+  previewImg.addEventListener('error', frameDone);
+  function scrub(t) {
+    if (P.mode === 'play' && P.chunk && t >= P.chunk.start && t < P.chunk.end && playVideo.readyState >= 1) {
+      previewBox.classList.add('hidden');
+      playVideo.currentTime = t - P.chunk.start;
+    } else if (blockAt(t)) {
+      frameWanted = t;
+      loadFrame();
+    }
+  }
+
   track.addEventListener('pointerdown', (e) => {
     P.dragging = true;
+    wasPlaying = P.mode === 'play' && !playVideo.paused;
+    if (wasPlaying) playVideo.pause();
     track.setPointerCapture(e.pointerId);
     P.pos = tOfX(e.clientX);
     P.follow = false;
     drawHead();
+    scrub(P.pos);
   });
   track.addEventListener('pointermove', (e) => {
     const t = tOfX(e.clientX);
     hover.classList.remove('hidden');
     hover.style.left = xOf(t) + '%';
     hover.textContent = fmtTime(t * 1000) + (blockAt(t) ? '' : ' · אין הקלטה');
-    if (P.dragging) { P.pos = Math.min(t, now()); drawHead(); }
+    if (P.dragging) { P.pos = Math.min(t, now()); drawHead(); scrub(P.pos); }
   });
   track.addEventListener('pointerleave', () => hover.classList.add('hidden'));
   const endDrag = (e) => {
     if (!P.dragging) return;
     P.dragging = false;
     try { track.releasePointerCapture(e.pointerId); } catch {}
-    if (P.pos >= now() - 15) showLive(); else seekTo(P.pos, -1);
+    frameWanted = null;
+    if (P.pos >= now() - 15) { previewBox.classList.add('hidden'); showLive(); }
+    else if (!blockAt(P.pos)) { previewBox.classList.add('hidden'); seekTo(P.pos, -1); }
+    else seekTo(P.pos, -1);      // the preview frame stays up until the video plays
   };
   track.addEventListener('pointerup', endDrag);
   track.addEventListener('pointercancel', endDrag);

@@ -833,6 +833,16 @@ function setup(app, h) {
     res.json({ ok: true, blocks: blocks.map(([s, e]) => [Math.round(s * 10) / 10, Math.round(e * 10) / 10]) });
   }));
 
+  // One frame from the recordings at time t (unix seconds) — preview while scrubbing.
+  r.get('/:id/frame', wrap(async (req, res) => {
+    const c = findCam(req.params.id);
+    if (!c) return res.status(404).json({ ok: false, error: 'not found' });
+    const t = Number(req.query.t);
+    if (!(t > 0)) fail('t: unix seconds');
+    const h = Math.min(Math.max(Number(req.query.h) || 720, 120), 1440);
+    await proxy(req, res, `/api/${c.id}/recordings/${t.toFixed(2)}/snapshot.jpg?height=${h}`);
+  }));
+
   // Live fMP4 from go2rtc (inside Frigate). ?quality=sub for the grid / slow links.
   r.get('/:id/live', wrap(async (req, res) => {
     const c = findCam(req.params.id);
