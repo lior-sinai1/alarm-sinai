@@ -40,6 +40,8 @@ const PLC_PORT            = 502;
 const PLC_ID              = 1;
 const PORT                = 3000;
 const TOKENS_FILE         = path.join(__dirname, 'fcm-tokens.json');
+const HISTORY_FILE        = path.join(__dirname, 'history.json');
+const HISTORY_MAX         = 1000;
 const SERVICE_ACCOUNT_FILE = path.join(__dirname, 'firebase-service-account.json');
 
 // ─── Bypass map: sensor app-key → bypass coil (M50–M75) ──────────────────────
@@ -115,6 +117,33 @@ function saveTokens(tokens) {
 }
 
 let fcmTokens = loadTokens();
+
+// ─── Event history (shown by the desktop app) ─────────────────────────────────
+// Every push notification is also kept here, newest first, so clients other than
+// the phone (which keeps its own list) can show what happened.
+function loadHistory() {
+  try {
+    if (fs.existsSync(HISTORY_FILE))
+      return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
+  } catch (e) {
+    console.error('history.json unreadable, starting empty:', e.message);
+  }
+  return [];
+}
+
+let history = loadHistory();
+
+function addHistory(type, title, body, extra = {}) {
+  history.unshift({ ts: Date.now(), type, title, body, ...extra });
+  if (history.length > HISTORY_MAX) history.length = HISTORY_MAX;
+  try {
+    const tmp = HISTORY_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(history), { mode: 0o600 });
+    fs.renameSync(tmp, HISTORY_FILE);
+  } catch (e) {
+    console.error('history save failed:', e.message);
+  }
+}
 
 // ─── Modbus client ────────────────────────────────────────────────────────────
 const client = new ModbusRTU();
@@ -281,6 +310,7 @@ async function detectChanges(status) {
 
 // `extra` = additional string fields for the app (e.g. eventId / cameraId for camera alerts).
 async function sendPush(title, body, type, extra = {}) {
+  addHistory(type, title, body, extra);
   if (!fcmEnabled || fcmTokens.length === 0) return;
   const invalidTokens = [];
   for (const token of [...fcmTokens]) {
@@ -376,9 +406,23 @@ app.post('/register-token', (req, res) => {
   res.json({ ok: true });
 });
 
+// GET /history?limit=200  — newest first
+app.get('/history', (req, res) => {
+  const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), HISTORY_MAX);
+  res.json({ ok: true, events: history.slice(0, limit) });
+});
+
+// DELETE /history  — clears the server-side list (the phone keeps its own)
+app.delete('/history', (_req, res) => {
+  history = [];
+  try { fs.rmSync(HISTORY_FILE, { force: true }); } catch (_) {}
+  res.json({ ok: true });
+});
+
 // ─── Cameras (/cameras/*) ─────────────────────────────────────────────────────
 cameras.setup(app, {
   sendPush,
+  addHistory,
   getStatus: () => cachedStatus,
   writeCoil: async (coil, value) => {
     if (!connected) throw new Error('PLC not connected');

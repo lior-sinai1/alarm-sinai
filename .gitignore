@@ -11,3 +11,10 @@ android/app/build/
 android/wear/build/
 *.keystore
 *.jks
+
+# Server runtime data
+history.json
+history.json.tmp
+
+# Desktop app build output
+desktop/dist/

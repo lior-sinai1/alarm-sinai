@@ -36,6 +36,7 @@ const DETECTOR_DEVICE  = process.env.FRIGATE_DETECTOR_DEVICE === 'CPU' ? 'CPU' :
 
 const SIREN_COIL        = 20;      // %M20 — camera siren request, held until stop / disarm
 const EVENT_POLL_MS     = 2000;
+const EXPORT_MAX_SEC    = 2 * 3600; // longest time-range export (desktop app) per request
 const FACE_WAIT_MS      = 4000;    // time face recognition gets before a person counts as a stranger
 const ALERT_COOLDOWN_MS = 60000;   // per camera
 const SIREN_PUSH_GRACE  = 15000;   // M19 rising this soon after we set M20 → skip the generic alarm push
@@ -55,7 +56,9 @@ const DEFAULT_RTSP_SUB  = 'rtsp://{user}:{password}@{ip}:554/user={user}&passwor
 // ─── Settings ────────────────────────────────────────────────────────────────
 const DEFAULT_SETTINGS = {
   cameras: [],
-  detection: { manual: false, armLinked: true, schedule: { enabled: false, ranges: [] } },
+  // authorizedGraceSec: no "stranger" alert on a camera where an authorised person was
+  // recognised within this many seconds (0 = off).
+  detection: { manual: false, armLinked: true, authorizedGraceSec: 60, schedule: { enabled: false, ranges: [] } },
   response: 'push',
 };
 
@@ -175,6 +178,11 @@ function validateGlobal(body) {
     const det = { ...settings.detection };
     if (d.manual !== undefined)    { if (typeof d.manual !== 'boolean') fail('detection.manual: boolean'); det.manual = d.manual; }
     if (d.armLinked !== undefined) { if (typeof d.armLinked !== 'boolean') fail('detection.armLinked: boolean'); det.armLinked = d.armLinked; }
+    if (d.authorizedGraceSec !== undefined) {
+      if (!Number.isInteger(d.authorizedGraceSec) || d.authorizedGraceSec < 0 || d.authorizedGraceSec > 600)
+        fail('detection.authorizedGraceSec: 0-600 seconds');
+      det.authorizedGraceSec = d.authorizedGraceSec;
+    }
     if (d.schedule !== undefined) {
       const s = d.schedule;
       if (typeof s !== 'object' || s === null || typeof s.enabled !== 'boolean' || !Array.isArray(s.ranges) || s.ranges.length > 10)
@@ -504,6 +512,7 @@ function onvifDiscover(timeout = 3000) {
 // ─── Events → alerts ─────────────────────────────────────────────────────────
 const seen = new Map();        // frigate event id → { first, done }
 const lastAlertAt = new Map(); // camera id → ms
+const lastAuthorizedAt = new Map(); // camera id → ms an authorised face was last seen
 let sirenSetAt = 0;
 let hooks = null;              // { sendPush, writeCoil, getStatus }
 
@@ -527,11 +536,11 @@ async function raiseAlert(cam, e, kind) {
       console.error('camera siren (M20) write failed:', err.message);
     }
   }
-  if (r === 'push' || r === 'both') {
-    const title = kind === 'stranger' ? 'אדם זר!' : 'זוהה אדם';
-    const body = kind === 'stranger' ? `אדם לא מזוהה — ${cam.name}` : `אדם באזור המסומן — ${cam.name}`;
-    await hooks.sendPush(title, body, 'intruder', { eventId: e.id, cameraId: cam.id, cameraName: cam.name, kind });
-  }
+  const title = kind === 'stranger' ? 'אדם זר!' : 'זוהה אדם';
+  const body = kind === 'stranger' ? `אדם לא מזוהה — ${cam.name}` : `אדם באזור המסומן — ${cam.name}`;
+  const extra = { eventId: e.id, cameraId: cam.id, cameraName: cam.name, kind };
+  if (r === 'push' || r === 'both') await hooks.sendPush(title, body, 'intruder', extra);
+  else hooks.addHistory?.('intruder', title + ' (סירנה)', body, extra);   // siren only: no push, still logged
 }
 
 async function pollEvents() {
@@ -546,6 +555,15 @@ async function pollEvents() {
   }
   if (!Array.isArray(events)) return;
   const now = Date.now();
+  const graceMs = (settings.detection.authorizedGraceSec ?? 60) * 1000;
+
+  // First pass: remember when each camera last saw an authorised person, so a
+  // stranger arriving together with (or shortly after) them is not reported.
+  for (const e of events) {
+    if (!subLabelName(e)) continue;
+    const seenAt = e.end_time ? e.end_time * 1000 : now;
+    if (seenAt > (lastAuthorizedAt.get(e.camera) || 0)) lastAuthorizedAt.set(e.camera, seenAt);
+  }
 
   for (const e of events) {
     const cam = settings.cameras.find((c) => c.id === e.camera);
@@ -564,6 +582,10 @@ async function pollEvents() {
       if (subLabelName(e)) { st.done = true; continue; } // recognised as an authorised person
       if (now - st.first >= FACE_WAIT_MS || e.end_time) {
         st.done = true;
+        if (graceMs && now - (lastAuthorizedAt.get(cam.id) || 0) <= graceMs) {
+          console.log(`camera: stranger on ${cam.name} ignored — authorised person seen within ${graceMs / 1000}s (event ${e.id})`);
+          continue;
+        }
         await raiseAlert(cam, e, 'stranger');
       }
     }
@@ -777,6 +799,18 @@ function setup(app, h) {
     await proxy(req, res, `/api/${c.id}/latest.jpg?h=${h}`);
   }));
 
+  // A stretch of recording by time (unix seconds), as one MP4 — for saving on the PC.
+  // Frigate has footage only where it recorded (with "smart" analysis: around detections).
+  r.get('/:id/export', wrap(async (req, res) => {
+    const c = findCam(req.params.id);
+    if (!c) return res.status(404).json({ ok: false, error: 'not found' });
+    const start = Number(req.query.start), end = Number(req.query.end);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start <= 0 || end <= start)
+      fail('start/end: unix seconds, end after start');
+    if (end - start > EXPORT_MAX_SEC) fail(`up to ${EXPORT_MAX_SEC / 3600} hours per file`);
+    await proxy(req, res, `/api/${c.id}/start/${start}/end/${end}/clip.mp4`, { timeout: 600000 });
+  }));
+
   // Live fMP4 from go2rtc (inside Frigate). ?quality=sub for the grid / slow links.
   r.get('/:id/live', wrap(async (req, res) => {
     const c = findCam(req.params.id);
@@ -796,4 +830,4 @@ function setup(app, h) {
 
 module.exports = { setup, onStatus, recentlyRaisedSiren,
   // exported for tests
-  _internal: { toYaml, validateCamera, validateGlobal, scheduleActive, lineToPolygon, buildFrigateConfig, supportsFaces, setSettings: (s) => { settings = s; } } };
+  _internal: { _reset: () => { seen.clear(); lastAlertAt.clear(); lastAuthorizedAt.clear(); }, pollEvents, toYaml, validateCamera, validateGlobal, scheduleActive, lineToPolygon, buildFrigateConfig, supportsFaces, setSettings: (s) => { settings = s; } } };

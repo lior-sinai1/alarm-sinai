@@ -253,7 +253,10 @@ internal fun RotatePanel(
             Text("סיבוב התמונה", fontWeight = FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf(0, 90, 180, 270).forEach { r ->
-                    FilterChip(selected = rotation == r, onClick = { onRotate(r) }, label = { Text("$r°") })
+                    FilterChip(
+                        selected = rotation == r, onClick = { onRotate(r) },
+                        label = { Text("$r°", maxLines = 1, softWrap = false, fontSize = 13.sp) }
+                    )
                 }
             }
             Text("כיוונון עדין: %.1f°".format(tilt), fontSize = 12.sp)

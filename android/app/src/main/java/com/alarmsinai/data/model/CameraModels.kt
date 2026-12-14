@@ -41,6 +41,8 @@ data class CameraZone(
 data class Detection(
     val manual: Boolean = false,
     val armLinked: Boolean = true,
+    /** No "stranger" alert if an authorised face was seen on that camera within this many seconds. */
+    val authorizedGraceSec: Int = 60,
     val schedule: Schedule = Schedule()
 )
 

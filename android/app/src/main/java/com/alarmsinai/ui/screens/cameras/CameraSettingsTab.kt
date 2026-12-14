@@ -138,6 +138,8 @@ private fun DetectionSection(ov: CamerasOverview, onSave: (Detection, String) ->
     var manual by remember(ov.detection) { mutableStateOf(ov.detection.manual) }
     var armLinked by remember(ov.detection) { mutableStateOf(ov.detection.armLinked) }
     var schedOn by remember(ov.detection) { mutableStateOf(ov.detection.schedule.enabled) }
+    var grace by remember(ov.detection) { mutableStateOf(ov.detection.authorizedGraceSec.toString()) }
+    val graceInt = grace.toIntOrNull()?.takeIf { it in 0..600 }
     val ranges = remember(ov.detection) { mutableStateListOf(*ov.detection.schedule.ranges.toTypedArray()) }
     var response by remember(ov.response) { mutableStateOf(ov.response) }
 
@@ -153,6 +155,14 @@ private fun DetectionSection(ov: CamerasOverview, onSave: (Detection, String) ->
                 }
                 if (ranges.size < 10) TextButton(onClick = { ranges.add(ScheduleRange()) }) { Text("+ טווח שעות") }
             }
+            OutlinedTextField(
+                grace, { grace = it.filter(Char::isDigit).take(3) },
+                label = { Text("שניות שבהן מורש \"מכסה\" על זר") },
+                supportingText = { Text("אם אדם מורשה זוהה באותה מצלמה בזמן הזה — לא תישלח התראת \"זר\". 0 = כבוי.") },
+                isError = graceInt == null, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+            )
             Text(
                 "ההקלטה עצמה פועלת תמיד; ההגדרה הזו קובעת מתי נשלחות התראות.",
                 fontSize = 12.sp, color = Color.Gray, modifier = Modifier.padding(top = 4.dp)
@@ -174,7 +184,8 @@ private fun DetectionSection(ov: CamerasOverview, onSave: (Detection, String) ->
         }
     }
     Button(
-        onClick = { onSave(Detection(manual, armLinked, com.alarmsinai.data.model.Schedule(schedOn, ranges.toList())), response) },
+        enabled = graceInt != null,
+        onClick = { onSave(Detection(manual, armLinked, graceInt ?: 60, com.alarmsinai.data.model.Schedule(schedOn, ranges.toList())), response) },
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
     ) { Text("שמירת הגדרות זיהוי") }
 }
@@ -246,7 +257,11 @@ private fun CameraEditor(vm: CamerasViewModel, cam: CameraInfo, faceSupported: B
 
     val daysInt = days.toIntOrNull()
     val ipOk = Regex("^(\\d{1,3}\\.){3}\\d{1,3}$").matches(ip)
-    val valid = name.isNotBlank() && ipOk && daysInt != null && daysInt in 1..365 && (!isNew || pass.isNotEmpty())
+    // XMEye puts the credentials inside the RTSP URL; these characters break it.
+    val badChars = "@#&?%/:,;'\"\\ "
+    val passBad = pass.any { it in badChars }
+    val userBad = user.any { it in badChars }
+    val valid = name.isNotBlank() && ipOk && daysInt != null && daysInt in 1..365 && (!isNew || pass.isNotEmpty()) && !passBad && !userBad
 
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -258,10 +273,12 @@ private fun CameraEditor(vm: CamerasViewModel, cam: CameraInfo, faceSupported: B
                 OutlinedTextField(name, { name = it.take(40) }, label = { Text("שם") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(ip, { ip = it.trim() }, label = { Text("כתובת IP") }, singleLine = true, isError = ip.isNotEmpty() && !ipOk,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(user, { user = it }, label = { Text("שם משתמש של המצלמה") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(user, { user = it }, label = { Text("שם משתמש של המצלמה") }, singleLine = true, isError = userBad, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(
                     pass, { pass = it },
                     label = { Text(if (isNew) "סיסמת המצלמה" else "סיסמה (ריק = ללא שינוי)") },
+                    isError = passBad,
+                    supportingText = { if (passBad) Text("בלי סימנים: @ # & ? % / : , ; ' \" \\ או רווח — רק אותיות ומספרים") },
                     singleLine = true, visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     modifier = Modifier.fillMaxWidth()

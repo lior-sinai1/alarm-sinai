@@ -12,8 +12,8 @@ android {
         applicationId   = "com.alarmsinai"
         minSdk          = 26
         targetSdk       = 34
-        versionCode     = 7
-        versionName     = "2.1.3"
+        versionCode     = 8
+        versionName     = "2.2.0"
         buildConfigField("String", "ALARM_API_KEY", "\"${rootProject.extra["alarmApiKey"]}\"")
     }
 

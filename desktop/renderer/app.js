@@ -1,0 +1,985 @@
+'use strict';
+
+// Alarm Sinai desktop — window logic. Mirrors the Android app's screens.
+// All JSON calls go through window.alarm.api (main process adds the key);
+// <img>/<video> load straight from the server (main process adds the key header).
+
+const $ = (id) => document.getElementById(id);
+
+// ─── Constants (same as the app / server.js) ─────────────────────────────────
+const SENSOR_NAMES = {
+  182: 'דלת כניסה', 201: 'חלון מטבח', 202: 'דלת מטבח', 203: 'ויטרינה סלון', 204: 'הגנת צופר',
+  205: 'חלון הורים מזרחי ימין', 206: 'חלון הורים מזרחי שמאלי', 207: 'חלון הורים צפוני חזית',
+  208: 'סלון', 209: 'פרגולה', 210: 'חלון רחצה הורים', 211: 'חדר הורים', 212: 'ממ"ד',
+  213: "רחבת חדרים קומה א'", 214: "דלת מרפסת קומה א'", 215: 'חדר נוף חלון מערבי',
+  216: 'חדר נוף ויטרינה', 217: 'חדר נוף חלון מזרחי', 218: 'חלון חדר כביסה',
+  219: "מרפסת קומה א'", 222: 'חלון סלון',
+};
+const SENSOR_BYPASS_MAP = {
+  182: 50, 201: 51, 202: 52, 203: 53, 204: 54, 205: 55, 206: 56, 207: 57, 208: 58, 209: 59,
+  210: 60, 211: 61, 212: 62, 213: 63, 214: 64, 215: 65, 216: 66, 217: 67, 218: 68, 219: 69, 222: 75,
+};
+const ZONES = [[9, 'היקפית'], [10, 'נפח'], [11, "קומה א'"], [12, 'מלעה']];
+const LABELS = { person: 'אדם', car: 'רכב', dog: 'כלב', cat: 'חתול' };
+const DAY_NAMES = ['א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ש'];
+const EXPORT_MAX_SEC = 2 * 3600;
+
+// ─── Small helpers ───────────────────────────────────────────────────────────
+// h('div', { class: 'x', onclick: fn, style: { width: '1px' } }, child, 'text', ...)
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k === 'style') Object.assign(el.style, v);
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k in el && typeof v !== 'string') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) el.append(c instanceof Node ? c : String(c));
+  return el;
+}
+const pad = (n) => String(n).padStart(2, '0');
+const fmtDateTime = (ms) => { const d = new Date(ms); return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+const fmtTime = (ms) => { const d = new Date(ms); return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`; };
+const isoDate = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const fileStamp = (ms) => { const d = new Date(ms); return `${isoDate(d)}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`; };
+const fmtBytes = (b) => b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.round(b / 1024)} KB`;
+
+let toastTimer = null;
+function toast(msg, kind = '') {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'toast ' + kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), kind === 'error' ? 6000 : 3500);
+}
+
+class ApiError extends Error {
+  constructor(msg, status, data) { super(msg); this.status = status; this.data = data; }
+}
+async function api(method, path, body) {
+  const r = await window.alarm.api(method, path, body);
+  if (!r.ok) throw new ApiError(r.data?.error || `HTTP ${r.status}`, r.status, r.data);
+  return r.data;
+}
+
+function modal(content, { wide = false, onClose } = {}) {
+  const box = h('div', { class: 'modal' + (wide ? ' wide' : '') }, content);
+  const back = h('div', { class: 'modal-back' }, box);
+  const close = () => { back.remove(); document.removeEventListener('keydown', esc); onClose?.(); };
+  const esc = (e) => { if (e.key === 'Escape') close(); };
+  back.addEventListener('mousedown', (e) => { if (e.target === back) close(); });
+  document.addEventListener('keydown', esc);
+  $('modal-root').append(back);
+  return { close, box };
+}
+
+function confirmBox(title, text, okLabel = 'אישור') {
+  return new Promise((resolve) => {
+    let result = false;
+    const m = modal([
+      h('h2', { text: title }),
+      text && h('p', { text }),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn danger', text: okLabel, onclick: () => { result = true; m.close(); } }),
+        h('button', { class: 'btn', text: 'ביטול', onclick: () => m.close() })),
+    ], { onClose: () => resolve(result) });
+  });
+}
+
+function switchEl(checked, onchange, disabled = false) {
+  const input = h('input', { type: 'checkbox', checked, disabled, onchange: () => onchange(input.checked) });
+  return h('label', { class: 'switch' }, input, h('span'));
+}
+
+// ─── State ───────────────────────────────────────────────────────────────────
+const S = {
+  cfg: null,
+  status: null,
+  connError: null,
+  view: 'control',
+  bypassHoldUntil: 0,
+  disabled: new Set(),
+  prevMw1: null, prevMw2: null, mw1Running: false, mw2Running: false,
+  zoneBusy: false,
+  cams: null,          // GET /cameras/ overview
+  camSub: 'live',
+  faces: [],
+};
+const base = () => S.cfg?.serverUrl || '';
+
+// ─── Navigation ──────────────────────────────────────────────────────────────
+function showView(v) {
+  S.view = v;
+  for (const b of document.querySelectorAll('#nav button')) b.classList.toggle('active', b.dataset.view === v);
+  for (const s of document.querySelectorAll('.view')) s.classList.toggle('active', s.id === 'view-' + v);
+  if (v !== 'cameras') stopLive();
+  if (v === 'cameras') enterCameras();
+  if (v === 'history') loadHistory();
+  if (v === 'sensors') renderSensors();
+  if (v === 'generator') renderGenerator();
+}
+for (const b of document.querySelectorAll('#nav button')) b.addEventListener('click', () => showView(b.dataset.view));
+
+// ─── Status polling ──────────────────────────────────────────────────────────
+async function pollLoop() {
+  for (;;) {
+    let delay = 1000;
+    if (S.cfg?.serverUrl && S.cfg?.hasKey) {
+      try {
+        const s = await api('GET', '/status');
+        S.status = s;
+        S.connError = null;
+        detectChanges(s);
+      } catch (e) {
+        S.connError = e.status ? `HTTP ${e.status}: ${e.message}` : e.message;
+        delay = 3000;
+      }
+    } else {
+      S.connError = 'לא הוגדר חיבור — עבור ללשונית "הגדרות"';
+      delay = 1500;
+    }
+    renderConn();
+    if (S.view === 'control') renderControl();
+    if (S.view === 'sensors') renderSensors();
+    if (S.view === 'generator') renderGenerator();
+    await new Promise((r) => setTimeout(r, delay));
+  }
+}
+
+// Same countdown detection as the app: a timer "runs" while the PLC value drops.
+function detectChanges(s) {
+  if (s.m175 === 0) { S.mw1Running = false; S.mw2Running = false; }
+  else {
+    if (s.mw1 === 0) S.mw1Running = false; else if (S.prevMw1 !== null && s.mw1 < S.prevMw1) S.mw1Running = true;
+    if (s.mw2 === 0) S.mw2Running = false; else if (S.prevMw2 !== null && s.mw2 < S.prevMw2) S.mw2Running = true;
+  }
+  S.prevMw1 = s.mw1; S.prevMw2 = s.mw2;
+  if (Date.now() > S.bypassHoldUntil)
+    S.disabled = new Set(Object.entries(s.bypasses || {}).filter(([, v]) => v === 1).map(([k]) => k));
+}
+
+function renderConn() {
+  const ok = !S.connError && S.status?.connected;
+  const dot = $('conn-dot');
+  dot.className = 'dot' + (ok ? ' ok' : (!S.connError && S.status ? ' warn' : ''));
+  $('conn-text').textContent = ok ? 'מחובר' : (S.connError ? 'אין חיבור' : 'השרת לא מחובר לבקר (PLC)');
+  $('conn-detail').textContent = S.connError || '';
+  $('conn-detail').title = S.connError || '';
+}
+
+// ─── Control ─────────────────────────────────────────────────────────────────
+const zoneButtons = ZONES.map(([zone, label]) => {
+  const b = h('button', { class: 'zone-btn', text: label, onclick: () => zoneClick(zone) });
+  $('zones').append(b);
+  return b;
+});
+
+async function zoneClick(zone) {
+  const s = S.status;
+  if (!s || S.connError) return toast('אין חיבור לשרת', 'error');
+  const disarm = s.m175 === 1 || s.m19 === 1;
+  S.zoneBusy = true; renderControl();
+  try {
+    if (disarm) await api('POST', '/disarm');
+    else await api('POST', '/arm', { zone });
+  } catch (e) {
+    toast('שגיאה: ' + e.message, 'error');
+  } finally {
+    S.zoneBusy = false; renderControl();
+  }
+}
+
+$('siren-stop').addEventListener('click', async () => {
+  try { await api('POST', '/cameras/siren/stop'); toast('הסירנה כובתה', 'ok'); }
+  catch (e) { toast('שגיאה: ' + e.message, 'error'); }
+});
+
+function renderControl() {
+  const s = S.connError ? null : S.status;
+  const alarm = s?.m19 === 1, armed = s?.m175 === 1;
+  const breached = s ? Object.entries(s.sensors || {}).filter(([k, v]) => v === 1 && !S.disabled.has(k)).map(([k]) => SENSOR_NAMES[k]).filter(Boolean) : [];
+  const bypassed = [...S.disabled].map((k) => SENSOR_NAMES[k]).filter(Boolean);
+  const counting = S.mw1Running && s?.mw1 > 0;
+
+  let text, color;
+  if (!s) [text, color] = ['מתחבר...', 'c-gray'];
+  else if (alarm) [text, color] = ['אזעקה!', 'c-red'];
+  else if (counting) [text, color] = [String(s.mw1), 'c-green'];
+  else if (armed) [text, color] = ['מערכת דרוכה', 'c-green'];
+  else if (breached.length) [text, color] = [breached.join('\n'), 'c-orange'];
+  else [text, color] = ['המערכת מוכנה', 'c-gray'];
+
+  const st = $('status-text');
+  st.textContent = text;
+  st.className = `status-text ${color}${counting ? ' big' : ''}`;
+  $('status-card').classList.toggle('blink', alarm);
+
+  const br = $('status-breached');
+  br.textContent = breached.join(' · ');
+  br.classList.toggle('hidden', !(alarm && breached.length));
+
+  const bp = $('status-bypassed');
+  bp.replaceChildren(...bypassed.map((n) => h('div', { text: '⛔ ' + n })));
+  bp.classList.toggle('hidden', !bypassed.length);
+
+  $('timer2').classList.toggle('hidden', !(S.mw2Running && s?.mw2 > 0));
+  $('timer2-value').textContent = s?.mw2 ?? '';
+  $('siren-card').classList.toggle('hidden', s?.m20 !== 1);
+
+  $('zone-hint').textContent = armed || alarm ? 'לחץ לנטרול' : 'בחר מעגל לדריכה';
+  $('zones').classList.toggle('blink', alarm);
+  zoneButtons.forEach((b, i) => {
+    b.textContent = armed || alarm ? 'נטרל' : ZONES[i][1];
+    b.className = 'zone-btn' + (alarm ? ' alarm' : armed ? ' armed' : '');
+    b.disabled = S.zoneBusy || !s;
+  });
+}
+
+// ─── Sensors ─────────────────────────────────────────────────────────────────
+const sensorRows = {};
+for (const [addr, name] of Object.entries(SENSOR_NAMES)) {
+  const coil = SENSOR_BYPASS_MAP[addr];
+  const state = h('span', { class: 'state', text: '—' });
+  const sw = switchEl(true, (on) => toggleSensor(addr, on), !coil);
+  const row = h('div', { class: 'sensor-row' },
+    h('div', { class: 'name' }, h('div', { text: name }), h('div', { class: 'muted small', text: coil ? `M${coil}` : 'ללא ביטול' })),
+    state, sw);
+  sensorRows[addr] = { row, state, input: sw.querySelector('input') };
+  $('sensor-list').append(row);
+}
+
+async function toggleSensor(addr, enabled) {
+  const coil = SENSOR_BYPASS_MAP[addr];
+  if (!coil) return;
+  // Optimistic, and hold off syncing from the PLC until the server has re-polled.
+  if (enabled) S.disabled.delete(addr); else S.disabled.add(addr);
+  S.bypassHoldUntil = Date.now() + 60000;
+  renderSensors();
+  try {
+    await api('POST', '/write-coil', { coil, value: !enabled });
+    S.bypassHoldUntil = Date.now() + 3000;
+  } catch (e) {
+    if (enabled) S.disabled.add(addr); else S.disabled.delete(addr);
+    S.bypassHoldUntil = 0;
+    toast('שגיאה: ' + e.message, 'error');
+    renderSensors();
+  }
+}
+
+function renderSensors() {
+  const s = S.connError ? null : S.status;
+  for (const [addr, r] of Object.entries(sensorRows)) {
+    const on = !S.disabled.has(addr);
+    r.row.classList.toggle('off', !on);
+    if (r.input.checked !== on) r.input.checked = on;
+    r.input.disabled = !SENSOR_BYPASS_MAP[addr] || !s;
+    const open = s?.sensors?.[addr] === 1;
+    r.state.textContent = !s ? '—' : open ? 'פתוח' : 'סגור';
+    r.state.className = 'state' + (open ? ' open' : '');
+  }
+}
+
+// ─── Generator ───────────────────────────────────────────────────────────────
+function renderGenerator() {
+  const s = S.connError ? null : S.status;
+  const g = s?.connected ? s.generator : null;
+  let a, b = '', c;
+  if (!g || !Object.keys(g).length) [a, c] = ['מתחבר...', 'c-gray'];
+  else if (g.oilPressure) [a, c] = ['לחץ שמן נמוך', 'c-red'];
+  else if (g.engineTemp) [a, c] = ['חום מנוע', 'c-red'];
+  else if (g.disabled) [a, c] = ['מושבט', 'c-gray'];
+  else if (g.maintenance) [a, c] = ['טיפול', 'c-blue'];
+  else if (g.manual && g.manualRunning) [a, c] = ['מערכת פועלת במצב ידני', 'c-red'];
+  else if (g.manual && g.manualCounter > 0) [a, b, c] = ['מצב ידני', String(g.manualCounter), 'c-red'];
+  else if (g.manual) [a, c] = ['מצב ידני', 'c-red'];
+  else if (g.automatic && g.mains) [a, b, c] = ['מתח רשת', 'מערכת בהמתנה', 'c-green'];
+  else if (g.automatic && !g.mains) [a, b, c] = ['רשת מנותקת', 'גנרטור חירום', 'c-red'];
+  else [a, c] = ['לא ידוע', 'c-gray'];
+  $('gen-status').textContent = a;
+  $('gen-status').className = 'gen-status ' + c;
+  $('gen-status2').textContent = b;
+  $('gen-status2').className = 'gen-status2 ' + c;
+  $('gen-hours').textContent = `${g?.engineHoursWhole ?? 0}.${g?.engineHoursTenths ?? 0}`;
+  $('gen-hours').parentElement.classList.toggle('counting', !!g?.engineCounting);
+  $('gen-oil').classList.toggle('bad', !!g?.oilPressure);
+  $('gen-temp').classList.toggle('bad', !!g?.engineTemp);
+  const mode = !g ? null : g.disabled ? 'disabled' : g.automatic ? 'automatic' : g.manual ? 'manual' : g.maintenance ? 'maintenance' : null;
+  for (const sp of document.querySelectorAll('#gen-modes span')) sp.classList.toggle('on', sp.dataset.mode === mode);
+}
+
+// ─── History ─────────────────────────────────────────────────────────────────
+const HIST_ICONS = { alarm: '🚨', arm: '🔒', disarm: '🔓', intruder: '📷' };
+
+async function loadHistory() {
+  const list = $('hist-list');
+  list.replaceChildren(h('p', { class: 'muted', text: 'טוען...' }));
+  try {
+    const d = await api('GET', '/history?limit=500');
+    if (!d.events.length) return list.replaceChildren(h('p', { class: 'muted', text: 'אין אירועים עדיין.' }));
+    list.replaceChildren(...d.events.map((e) => h('div', { class: 'hist-row' },
+      h('span', { class: 'icon', text: HIST_ICONS[e.type] || '•' }),
+      h('div', { class: 'body' },
+        h('div', { class: 'title', text: e.title }),
+        h('div', { class: 'muted', text: e.body }),
+        e.eventId && h('button', { class: 'btn small', style: { marginTop: '6px' }, text: 'צפייה בהקלטה', onclick: () => openClip({ id: e.eventId, cameraName: e.cameraName || '', startTime: e.ts / 1000, endTime: e.ts / 1000, label: 'person' }) })),
+      h('span', { class: 'time', text: fmtDateTime(e.ts) }))));
+  } catch (e) {
+    list.replaceChildren(h('p', { class: 'c-orange', text: e.status === 404
+      ? 'השרת עוד לא מעודכן לגרסה ששומרת היסטוריה (צריך git pull והפעלה מחדש של השרת).'
+      : 'שגיאה: ' + e.message }));
+  }
+}
+$('hist-refresh').addEventListener('click', loadHistory);
+$('hist-clear').addEventListener('click', async () => {
+  if (!await confirmBox('לנקות את ההיסטוריה?', 'הרשימה בשרת תימחק. הרשימה בטלפון לא משתנה.', 'ניקוי')) return;
+  try { await api('DELETE', '/history'); loadHistory(); } catch (e) { toast('שגיאה: ' + e.message, 'error'); }
+});
+
+// ─── Settings (connection) ───────────────────────────────────────────────────
+function renderSettings() {
+  $('cfg-url').value = S.cfg.serverUrl || '';
+  $('cfg-key').value = '';
+  $('cfg-key').placeholder = S.cfg.hasKey ? 'שמור — השאר ריק כדי לא לשנות' : 'הדבק את ALARM_API_KEY';
+  $('cfg-key-note').textContent = S.cfg.encryption ? '' : '⚠ הצפנת Windows לא זמינה — לא ניתן לשמור מפתח.';
+  $('app-version').textContent = 'גרסה ' + S.cfg.version;
+}
+$('cfg-save').addEventListener('click', async () => {
+  const btn = $('cfg-save'), out = $('cfg-result');
+  btn.disabled = true; out.textContent = 'בודק...'; out.className = 'small muted';
+  const r = await window.alarm.setConfig($('cfg-url').value, $('cfg-key').value);
+  S.cfg = await window.alarm.getConfig();
+  renderSettings();
+  btn.disabled = false;
+  if (r.ok) {
+    out.textContent = r.plc ? '✔ מחובר לשרת ולבקר' : '✔ מחובר לשרת (הבקר לא מחובר כרגע)';
+    out.className = 'small c-green';
+    S.cams = null;
+  } else {
+    out.textContent = '✖ ' + r.error;
+    out.className = 'small c-red';
+  }
+});
+
+// ─── Cameras ─────────────────────────────────────────────────────────────────
+for (const b of document.querySelectorAll('#cam-subnav button')) b.addEventListener('click', () => showCamSub(b.dataset.sub));
+
+function showCamSub(sub) {
+  S.camSub = sub;
+  for (const b of document.querySelectorAll('#cam-subnav button')) b.classList.toggle('active', b.dataset.sub === sub);
+  for (const d of document.querySelectorAll('#view-cameras .sub')) d.classList.toggle('active', d.id === 'cam-' + sub);
+  if (sub !== 'live') stopLive();
+  renderCamSub();
+}
+
+let camTimer = null;
+async function enterCameras() {
+  await loadCams();
+  renderCamSub();
+  clearInterval(camTimer);
+  camTimer = setInterval(() => { if (S.view === 'cameras') loadCams(true); else clearInterval(camTimer); }, 10000);
+}
+
+async function loadCams(quiet = false) {
+  try {
+    const prevIds = JSON.stringify((S.cams?.cameras || []).map((c) => [c.id, c.rotation, c.tilt]));
+    S.cams = await api('GET', '/cameras/');
+    renderCamState();
+    const ids = JSON.stringify(S.cams.cameras.map((c) => [c.id, c.rotation, c.tilt]));
+    if (quiet && ids !== prevIds && S.camSub === 'live') renderCamSub();
+  } catch (e) {
+    if (!quiet) {
+      S.cams = null;
+      $('cam-' + S.camSub).replaceChildren(h('p', { class: 'c-orange', text: 'לא ניתן לטעון את המצלמות: ' + e.message }));
+    }
+    $('cam-state').textContent = '';
+  }
+}
+
+function renderCamState() {
+  const c = S.cams;
+  if (!c) return;
+  const parts = [
+    c.frigateOk ? `Frigate ${c.frigateVersion || ''}` : '⚠ Frigate לא זמין',
+    c.detectionActive ? 'זיהוי: פעיל' : 'זיהוי: כבוי',
+  ];
+  if (c.sirenOn) parts.push('🚨 סירנה דולקת');
+  $('cam-state').textContent = parts.join(' · ');
+}
+
+function renderCamSub() {
+  if (!S.cams) return;
+  ({ live: renderLive, recordings: renderRecordings, range: renderRange, camsettings: renderCamSettings })[S.camSub]();
+}
+
+const camRotation = (c) => `rotate(${(c.rotation || 0) + (c.tilt || 0)}deg)` + ((c.rotation === 90 || c.rotation === 270) ? ' scale(0.5625)' : '');
+
+// A <video> for the live fMP4 stream; falls back to refreshing snapshots.
+function liveMedia(cam, quality) {
+  const box = h('div', { class: 'media-box' });
+  const transform = camRotation(cam);
+  const fallback = () => {
+    if (box._stopped || box._fell) return;
+    box._fell = true;
+    clearTimeout(box._starter);
+    video.pause(); video.removeAttribute('src'); video.load();
+    const img = h('img', { alt: cam.name, style: { transform } });
+    const tick = () => { img.src = `${base()}/cameras/${cam.id}/snapshot?h=${quality === 'sub' ? 480 : 1080}&t=${Date.now()}`; };
+    tick();
+    box._timer = setInterval(tick, 1500);
+    box.replaceChildren(img);
+  };
+  const video = h('video', { autoplay: true, muted: true, playsInline: true, style: { transform } });
+  video.muted = true;
+  video.addEventListener('error', fallback, { once: true });
+  // A stream that never starts (codec not supported) → snapshots.
+  box._starter = setTimeout(() => { if (video.readyState < 2) fallback(); }, 12000);
+  video.src = `${base()}/cameras/${cam.id}/live${quality === 'sub' ? '?quality=sub' : ''}`;
+  box.append(video);
+  return box;
+}
+
+function stopMedia(root) {
+  for (const el of [root, ...root.querySelectorAll('.media-box')]) {
+    el._stopped = true;
+    clearInterval(el._timer); clearTimeout(el._starter);
+  }
+  for (const v of root.querySelectorAll('video')) { v.pause(); v.removeAttribute('src'); v.load(); }
+}
+
+function stopLive() { stopMedia($('cam-live')); $('cam-live').replaceChildren(); }
+
+function renderLive() {
+  const root = $('cam-live');
+  stopMedia(root);
+  if (!S.cams.cameras.length) return root.replaceChildren(h('p', { class: 'muted', text: 'עדיין לא הוגדרו מצלמות — הוסף ב"הגדרות מצלמות".' }));
+  root.replaceChildren(h('div', { class: 'live-grid' }, S.cams.cameras.map((c) =>
+    h('div', { class: 'live-tile', title: 'לחץ להגדלה', onclick: () => openLiveBig(c) },
+      h('div', { class: 'title', text: c.name }),
+      liveMedia(c, 'sub')))));
+}
+
+function openLiveBig(cam) {
+  const media = liveMedia(cam, 'main');
+  modal([
+    h('h2', { text: cam.name }),
+    media,
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn', text: 'שמירת תמונה', onclick: () => saveSnapshot(cam) })),
+  ], { wide: true, onClose: () => stopMedia(media) });
+}
+
+function saveSnapshot(cam) {
+  // <a download> → Electron's download flow asks where to save (key header added by main).
+  const a = h('a', { href: `${base()}/cameras/${cam.id}/snapshot?h=1440`, download: `${cam.name}_${fileStamp(Date.now())}.jpg` });
+  document.body.append(a); a.click(); a.remove();
+}
+
+// ── Recordings ──
+const R = { events: [], selected: new Set(), camera: '', date: isoDate(new Date()) };
+
+function clipFileName(e) {
+  return `${e.cameraName}_${fileStamp(e.startTime * 1000)}_${LABELS[e.label] || e.label}${e.subLabel ? '_' + e.subLabel : ''}.mp4`;
+}
+
+function renderRecordings() {
+  const root = $('cam-recordings');
+  const camSel = h('select', { onchange: () => { R.camera = camSel.value; loadEvents(); } },
+    h('option', { value: '', text: 'כל המצלמות' }),
+    S.cams.cameras.map((c) => h('option', { value: c.id, text: c.name, selected: R.camera === c.id })));
+  const dateIn = h('input', { type: 'date', value: R.date, max: isoDate(new Date()), onchange: () => { R.date = dateIn.value; loadEvents(); } });
+  const dayShift = (n) => { const d = new Date(R.date + 'T00:00'); d.setDate(d.getDate() + n); if (d <= new Date()) { R.date = isoDate(d); dateIn.value = R.date; loadEvents(); } };
+
+  root.replaceChildren(
+    h('div', { class: 'toolbar' },
+      camSel,
+      h('button', { class: 'btn small', text: '›', title: 'יום קודם', onclick: () => dayShift(-1) }),
+      dateIn,
+      h('button', { class: 'btn small', text: '‹', title: 'יום הבא', onclick: () => dayShift(1) }),
+      h('button', { class: 'btn', text: 'רענון', onclick: loadEvents }),
+      h('span', { class: 'grow' }),
+      h('button', { id: 'rec-selall', class: 'btn', text: 'בחר הכל', onclick: selectAllToggle }),
+      h('button', { id: 'rec-save-sel', class: 'btn primary', text: 'שמור נבחרים', onclick: () => saveClips([...R.selected].map((id) => R.events.find((e) => e.id === id)).filter(Boolean)) }),
+      h('button', { id: 'rec-save-day', class: 'btn', text: 'שמור את כל היום', onclick: () => saveClips(R.events.filter((e) => e.endTime)) })),
+    h('div', { id: 'rec-list' }));
+  loadEvents();
+}
+
+async function loadEvents() {
+  const list = $('rec-list');
+  if (!list) return;
+  list.replaceChildren(h('p', { class: 'muted', text: 'טוען...' }));
+  R.selected.clear();
+  const start = new Date(R.date + 'T00:00');
+  const end = new Date(start); end.setDate(end.getDate() + 1);
+  const q = new URLSearchParams({ limit: '200', after: String(start.getTime() / 1000), before: String(end.getTime() / 1000) });
+  if (R.camera) q.set('camera', R.camera);
+  try {
+    const d = await api('GET', '/cameras/events?' + q);
+    R.events = d.events;
+    renderEventGrid();
+  } catch (e) {
+    list.replaceChildren(h('p', { class: 'c-orange', text: 'שגיאה: ' + e.message }));
+  }
+}
+
+function updateRecToolbar() {
+  const n = R.selected.size;
+  const sel = $('rec-save-sel'), day = $('rec-save-day'), all = $('rec-selall');
+  if (!sel) return;
+  sel.textContent = n ? `שמור נבחרים (${n})` : 'שמור נבחרים';
+  sel.disabled = !n;
+  const done = R.events.filter((e) => e.endTime).length;
+  day.textContent = `שמור את כל היום (${done})`;
+  day.disabled = !done;
+  all.textContent = n && n === done ? 'נקה בחירה' : 'בחר הכל';
+}
+
+function selectAllToggle() {
+  const done = R.events.filter((e) => e.endTime);
+  if (R.selected.size === done.length) R.selected.clear();
+  else done.forEach((e) => R.selected.add(e.id));
+  renderEventGrid();
+}
+
+function renderEventGrid() {
+  const list = $('rec-list');
+  if (!R.events.length) { list.replaceChildren(h('p', { class: 'muted', text: 'אין הקלטות ביום הזה.' })); updateRecToolbar(); return; }
+  list.replaceChildren(h('div', { class: 'rec-grid' }, R.events.map((e) => {
+    const finished = !!e.endTime;
+    const cb = h('input', {
+      type: 'checkbox', checked: R.selected.has(e.id), disabled: !finished, title: finished ? 'בחירה' : 'עדיין מקליט',
+      onclick: (ev) => ev.stopPropagation(),
+      onchange: () => { if (cb.checked) R.selected.add(e.id); else R.selected.delete(e.id); card.classList.toggle('selected', cb.checked); updateRecToolbar(); },
+    });
+    const dur = finished ? Math.round(e.endTime - e.startTime) : null;
+    const card = h('div', { class: 'rec-card' + (R.selected.has(e.id) ? ' selected' : '') },
+      h('div', { class: 'thumb', onclick: () => openClip(e) },
+        h('img', { loading: 'lazy', src: `${base()}/cameras/events/${e.id}/thumbnail`, alt: '' }), cb),
+      h('div', { class: 'info' },
+        h('div', {}, h('b', { text: fmtTime(e.startTime * 1000) }), ' · ', e.cameraName),
+        h('div', { class: 'muted' }, LABELS[e.label] || e.label, e.subLabel ? ` · ${e.subLabel}` : '', dur !== null ? ` · ${dur} שנ׳` : ' · מקליט...'),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn small', text: 'צפייה', onclick: () => openClip(e) }),
+          h('button', { class: 'btn small', text: 'שמור', disabled: !finished, onclick: () => saveClips([e]) }))));
+    return card;
+  })));
+  updateRecToolbar();
+}
+
+function openClip(e) {
+  const video = h('video', { controls: true, autoplay: true, style: { width: '100%', maxHeight: '70vh', background: '#000' } });
+  video.src = `${base()}/cameras/events/${e.id}/clip`;
+  modal([
+    h('h2', { text: `${e.cameraName} · ${fmtDateTime(e.startTime * 1000)}` }),
+    video,
+    h('div', { class: 'actions' }, h('button', { class: 'btn primary', text: 'שמירה למחשב', onclick: () => saveClips([e]) })),
+  ], { wide: true, onClose: () => { video.pause(); video.removeAttribute('src'); video.load(); } });
+}
+
+let downloading = false;
+async function saveClips(events) {
+  if (!events.length) return;
+  if (downloading) return toast('שמירה אחרת עדיין רצה', 'error');
+  downloading = true;
+  try {
+    const r = await window.alarm.downloadClips(events.map((e) => ({ eventId: e.id, fileName: clipFileName(e) })));
+    afterDownload(r, events.length);
+  } finally { downloading = false; }
+}
+
+function afterDownload(r, count) {
+  if (r.canceled) return;
+  if (r.error) return toast('שגיאה: ' + r.error, 'error');
+  if (r.failed?.length) {
+    modal([
+      h('h2', { text: `נשמרו ${r.saved} מתוך ${count}` }),
+      h('div', { class: 'list' }, r.failed.map((f) => h('div', { class: 'small' }, h('b', { text: f.name }), ' — ', f.error))),
+      h('div', { class: 'actions' }, r.folder && h('button', { class: 'btn', text: 'פתח תיקייה', onclick: () => window.alarm.showInFolder(r.folder) })),
+    ]);
+    return;
+  }
+  const where = r.file || r.folder;
+  toast(count === 1 ? 'הסרטון נשמר' : `${count} סרטונים נשמרו`, 'ok');
+  if (where) window.alarm.showInFolder(where);
+}
+
+window.alarm.onDownloadProgress((p) => {
+  const bar = $('dl-bar');
+  if (p.finished) { bar.classList.add('hidden'); return; }
+  bar.classList.remove('hidden');
+  $('dl-text').textContent = `${p.total > 1 ? `${p.done + 1}/${p.total} · ` : ''}${p.name} · ${fmtBytes(p.bytes || 0)}`;
+  const fill = $('dl-fill');
+  if (p.total > 1) { fill.classList.remove('indeterminate'); fill.style.width = `${(p.done / p.total) * 100}%`; }
+  else { fill.classList.add('indeterminate'); fill.style.width = ''; }
+});
+
+// ── Time-range export ──
+function renderRange() {
+  const root = $('cam-range');
+  if (!S.cams.cameras.length) return root.replaceChildren(h('p', { class: 'muted', text: 'אין מצלמות.' }));
+  const now = new Date();
+  const hourAgo = new Date(now.getTime() - 3600000);
+  const camSel = h('select', {}, S.cams.cameras.map((c) => h('option', { value: c.id, text: c.name })));
+  const date = h('input', { type: 'date', value: isoDate(hourAgo), max: isoDate(now) });
+  const from = h('input', { type: 'time', value: `${pad(hourAgo.getHours())}:${pad(hourAgo.getMinutes())}` });
+  const to = h('input', { type: 'time', value: `${pad(now.getHours())}:${pad(now.getMinutes())}` });
+  const msg = h('p', { class: 'small' });
+  const btn = h('button', { class: 'btn primary', text: 'שמירת הקטע למחשב' });
+
+  btn.addEventListener('click', async () => {
+    const s = new Date(`${date.value}T${from.value}`), e = new Date(`${date.value}T${to.value}`);
+    if (isNaN(s) || isNaN(e)) { msg.textContent = 'בחר תאריך ושעות'; msg.className = 'small c-red'; return; }
+    if (e <= s) e.setDate(e.getDate() + 1);              // e.g. 23:30 → 00:30 = across midnight
+    const start = Math.floor(s / 1000), end = Math.floor(e / 1000);
+    if (end - start > EXPORT_MAX_SEC) { msg.textContent = 'עד שעתיים בקובץ אחד'; msg.className = 'small c-red'; return; }
+    if (end * 1000 > Date.now() + 60000) { msg.textContent = 'שעת הסיום עוד לא הגיעה'; msg.className = 'small c-red'; return; }
+    const cam = S.cams.cameras.find((c) => c.id === camSel.value);
+    if (downloading) return toast('שמירה אחרת עדיין רצה', 'error');
+    downloading = true; btn.disabled = true;
+    msg.textContent = 'מכין את הקובץ... (קטע ארוך יכול לקחת כמה דקות)'; msg.className = 'small muted';
+    try {
+      const r = await window.alarm.downloadRange(cam.id, start, end,
+        `${cam.name}_${date.value}_${from.value.replace(':', '-')}_עד_${to.value.replace(':', '-')}.mp4`);
+      if (r.canceled) { msg.textContent = ''; return; }
+      if (!r.ok) { msg.textContent = '✖ ' + r.error; msg.className = 'small c-red'; return; }
+      msg.textContent = '✔ נשמר: ' + r.file; msg.className = 'small c-green';
+      window.alarm.showInFolder(r.file);
+    } finally { downloading = false; btn.disabled = false; }
+  });
+
+  root.replaceChildren(h('div', { class: 'narrow' },
+    h('h2', { text: 'שמירת קטע לפי שעות' }),
+    h('div', { class: 'card form' },
+      h('label', {}, 'מצלמה', camSel),
+      h('label', {}, 'תאריך', date),
+      h('div', { class: 'row' }, h('label', { class: 'grow' }, 'משעה', from), h('label', { class: 'grow' }, 'עד שעה', to)),
+      h('div', { class: 'row' }, btn),
+      msg),
+    h('p', { class: 'muted small', text: 'עד שעתיים בקובץ אחד. המצלמות מקליטות רק כשמזוהה אדם/רכב/תנועה (לפי הגדרות המצלמה), לכן בקטע שבו לא קרה כלום ייתכן שלא תהיה הקלטה, או שהקובץ יכלול רק את החלקים שהוקלטו.' })));
+}
+
+// ── Camera settings ──
+function analysisText(c) {
+  if (c.analysis === 'motion') return 'תנועה בלבד';
+  if (c.alertType === 'stranger') return 'זר (זיהוי פנים)';
+  if (c.alertType === 'person') return 'כל אדם';
+  return 'חכם, ללא התראה';
+}
+
+function radioGroup(name, options, selected, onSelect, enabled = () => true) {
+  const wrap = h('div');
+  const draw = (sel) => {
+    wrap.replaceChildren(...options.map(([value, label]) => {
+      const en = enabled(value);
+      return h('label', { class: 'radio' + (en ? '' : ' disabled') },
+        h('input', { type: 'radio', name, checked: sel === value, disabled: !en, onchange: () => onSelect(value) }), label);
+    }));
+  };
+  draw(selected);
+  wrap.redraw = draw;
+  return wrap;
+}
+
+function switchRow(label, sub, checked, onchange, disabled = false) {
+  return h('div', { class: 'switch-row' },
+    h('div', { class: 'text' }, h('div', { text: label }), sub && h('div', { class: 'muted small', text: sub })),
+    switchEl(checked, onchange, disabled));
+}
+
+function renderCamSettings() {
+  const root = $('cam-camsettings');
+  const ov = S.cams;
+  root.replaceChildren(h('div', { class: 'narrow' },
+    h('h3', { text: 'מצלמות' }),
+    h('div', { class: 'list' }, ov.cameras.map((c) => h('div', { class: 'card row', style: { marginBottom: '0' } },
+      h('div', { class: 'grow' }, h('b', { text: c.name }), h('div', { class: 'muted small', text: `${c.ip} · ${analysisText(c)} · ${c.retentionDays} ימים` })),
+      h('button', { class: 'btn', text: 'עריכה', onclick: () => cameraEditor(c) })))),
+    h('div', { class: 'row', style: { margin: '10px 0' } },
+      h('button', { class: 'btn primary', text: '🔍 חיפוש ברשת', onclick: scanDialog }),
+      h('button', { class: 'btn', text: '+ הוספה ידנית', onclick: () => cameraEditor(null) })),
+    detectionSection(ov),
+    facesSection(ov)));
+}
+
+function detectionSection(ov) {
+  const d = structuredClone(ov.detection);
+  let response = ov.response;
+  const rangesBox = h('div');
+  const graceIn = h('input', { type: 'number', min: 0, max: 600, value: d.authorizedGraceSec ?? 60 });
+
+  const drawRanges = () => {
+    rangesBox.replaceChildren(...(!d.schedule.enabled ? [] : [
+      ...d.schedule.ranges.map((r, i) => h('div', { class: 'range' },
+        h('div', { class: 'row' }, DAY_NAMES.map((n, day) => h('span', {
+          class: 'chip click' + (r.days.includes(day) ? ' on' : ''), text: n,
+          onclick: () => {
+            const days = r.days.includes(day) ? r.days.filter((x) => x !== day) : [...r.days, day].sort();
+            if (days.length) { r.days = days; drawRanges(); }
+          },
+        }))),
+        h('div', { class: 'row', style: { marginTop: '6px' } },
+          'מ-', h('input', { type: 'time', value: r.start, onchange: (e) => { r.start = e.target.value; } }),
+          'עד', h('input', { type: 'time', value: r.end, onchange: (e) => { r.end = e.target.value; } }),
+          h('button', { class: 'btn small', text: 'מחיקה', onclick: () => { d.schedule.ranges.splice(i, 1); drawRanges(); } })))),
+      d.schedule.ranges.length < 10 && h('button', { class: 'btn small', text: '+ טווח שעות', onclick: () => { d.schedule.ranges.push({ days: [0, 1, 2, 3, 4, 5, 6], start: '22:00', end: '06:00' }); drawRanges(); } }),
+    ]));
+  };
+  drawRanges();
+
+  const save = async () => {
+    const g = Number(graceIn.value);
+    if (!Number.isInteger(g) || g < 0 || g > 600) return toast('שניות: 0-600', 'error');
+    d.authorizedGraceSec = g;
+    try {
+      await api('PUT', '/cameras/settings', { detection: d, response });
+      toast('הגדרות הזיהוי נשמרו', 'ok');
+      await loadCams(true);
+    } catch (e) { toast('שגיאה: ' + e.message, 'error'); }
+  };
+
+  return h('div', {},
+    h('h3', { text: 'מתי הזיהוי פעיל' }),
+    h('div', { class: 'card' },
+      switchRow('ידני — פעיל תמיד', null, d.manual, (v) => { d.manual = v; }),
+      switchRow('כשהאזעקה דרוכה', 'הזיהוי נדלק יחד עם דריכת האזעקה', d.armLinked, (v) => { d.armLinked = v; }),
+      switchRow('לפי שעות קבועות', null, d.schedule.enabled, (v) => { d.schedule.enabled = v; drawRanges(); }),
+      rangesBox,
+      h('label', { class: 'field' }, h('span', { text: 'שניות שבהן מורשה "מכסה" על זר' }), graceIn),
+      h('p', { class: 'muted small', text: 'אם אדם מורשה זוהה באותה מצלמה בזמן הזה — לא תישלח התראת "זר". 0 = כבוי. ההקלטה עצמה פועלת תמיד; ההגדרות כאן קובעות מתי נשלחות התראות.' })),
+    h('h3', { text: 'מה קורה בהתראה' }),
+    h('div', { class: 'card' },
+      radioGroup('response', [['push', 'התראה לטלפון'], ['siren', 'סירנה'], ['both', 'סירנה + התראה לטלפון']], response, (v) => { response = v; }),
+      h('p', { class: 'muted small', text: 'הסירנה (M20) נשארת דולקת עד "עצור סירנה" או עד נטרול האזעקה.' })),
+    h('button', { class: 'btn primary', text: 'שמירת הגדרות זיהוי', onclick: save }));
+}
+
+function facesSection(ov) {
+  const box = h('div', { class: 'card' });
+  const draw = () => {
+    if (!ov.faceSupported) return box.replaceChildren(h('p', { class: 'muted', text: 'זיהוי פנים לא זמין כרגע בשרת (צריך Frigate 0.16 ומעלה).' }));
+    box.replaceChildren(
+      !S.faces.length && h('p', { class: 'muted small', text: 'עדיין לא הוזנו אנשים. הוסף לכל אדם 2-5 תמונות פנים ברורות.' }),
+      ...S.faces.map((f) => h('div', { class: 'row', style: { padding: '4px 0' } },
+        h('div', { class: 'grow' }, h('div', { text: f.name }), h('div', { class: 'muted small', text: `${f.images} תמונות` })),
+        h('button', { class: 'btn small', text: '+ תמונה', onclick: () => addFacePhoto(f.name) }),
+        h('button', { class: 'btn small', text: 'מחיקה', onclick: async () => {
+          if (!await confirmBox(`למחוק את ${f.name}?`, 'כל התמונות שלו יימחקו מהשרת.', 'מחיקה')) return;
+          try { S.faces = (await api('DELETE', `/cameras/faces/${encodeURIComponent(f.name)}`)).faces; draw(); } catch (e) { toast('שגיאה: ' + e.message, 'error'); }
+        } }))),
+      h('button', { class: 'btn', style: { marginTop: '8px' }, text: '+ אדם מורשה חדש', onclick: newFace }),
+      h('p', { class: 'muted small', text: 'התמונות נשמרות רק במחשב הבית, על הדיסק המוצפן.' }));
+  };
+  const addFacePhoto = async (name) => {
+    const r = await window.alarm.addFace(name);
+    if (r.canceled) return;
+    if (!r.ok) return toast('שגיאה: ' + (r.data?.error || `HTTP ${r.status}`), 'error');
+    S.faces = r.data.faces; draw(); toast('התמונה נוספה', 'ok');
+  };
+  const newFace = () => {
+    const input = h('input', { type: 'text', maxlength: 40 });
+    const ok = /^[\p{L}\p{N} _-]{1,40}$/u;
+    const m = modal([
+      h('h2', { text: 'שם האדם' }),
+      h('div', { class: 'form' }, input, h('p', { class: 'muted small', text: 'אותיות, ספרות, רווח, - או _. אחרי האישור תבחר תמונה.' })),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn primary', text: 'המשך לבחירת תמונה', onclick: () => {
+          const n = input.value.trim();
+          if (!ok.test(n)) { input.classList.add('invalid'); return; }
+          m.close(); addFacePhoto(n);
+        } }),
+        h('button', { class: 'btn', text: 'ביטול', onclick: () => m.close() })),
+    ]);
+    input.focus();
+  };
+  draw();
+  if (ov.faceSupported) api('GET', '/cameras/faces').then((d) => { S.faces = d.faces; draw(); }).catch(() => {});
+  return h('div', {}, h('h3', { text: 'אנשים מורשים' }), box);
+}
+
+async function scanDialog() {
+  const body = h('div', {}, h('p', { class: 'muted', text: 'מחפש... (כ-10 שניות)' }));
+  const m = modal([h('h2', { text: 'מצלמות ברשת הביתית' }), body,
+    h('div', { class: 'actions' }, h('button', { class: 'btn', text: 'סגירה', onclick: () => m.close() }))]);
+  try {
+    const d = await api('POST', '/cameras/scan');
+    if (!d.devices.length) return body.replaceChildren(h('p', { text: 'לא נמצאו מצלמות' }));
+    body.replaceChildren(...d.devices.map((dev) => h('div', { class: 'row', style: { padding: '8px 0', borderBottom: '1px solid #333' } },
+      h('div', { class: 'grow' }, h('b', { text: dev.ip }),
+        h('div', { class: 'muted small', text: [dev.name, dev.onvif && 'ONVIF', dev.rtsp && 'RTSP'].filter(Boolean).join(' · ') })),
+      dev.addedAs
+        ? h('span', { class: 'muted', text: 'קיימת: ' + dev.addedAs })
+        : h('button', { class: 'btn primary small', text: 'הוספה', onclick: () => { m.close(); cameraEditor(null, { name: dev.name || `מצלמה ${S.cams.cameras.length + 1}`, ip: dev.ip }); } }))));
+  } catch (e) {
+    body.replaceChildren(h('p', { class: 'c-red', text: 'שגיאה: ' + e.message }));
+  }
+}
+
+function cameraEditor(cam, preset = {}) {
+  const isNew = !cam;
+  const c = {
+    name: '', ip: '', username: 'admin', analysis: 'smart', alertType: 'person', faceRecognition: false,
+    retentionDays: 14, rotation: 0, tilt: 0, zone: null, ...(cam || {}), ...preset,
+  };
+  const faceSupported = !!S.cams.faceSupported;
+  const BAD = /[@#&?%/:,;'"\\ ]/;
+
+  const name = h('input', { type: 'text', maxlength: 40, value: c.name });
+  const ip = h('input', { type: 'text', dir: 'ltr', value: c.ip });
+  const user = h('input', { type: 'text', dir: 'ltr', value: c.username });
+  const pass = h('input', { type: 'password', dir: 'ltr', placeholder: isNew ? '' : 'ריק = ללא שינוי' });
+  const days = h('input', { type: 'number', min: 1, max: 365, value: c.retentionDays });
+  const rot = h('select', {}, [0, 90, 180, 270].map((r) => h('option', { value: r, text: `${r}°`, selected: c.rotation === r })));
+  const tilt = h('input', { type: 'number', min: -45, max: 45, step: 0.5, value: c.tilt });
+  const zoneText = h('span', { class: 'grow' });
+  const drawZoneText = () => { zoneText.textContent = c.zone?.type === 'polygon' ? `אזור מסומן (${c.zone.points.length} נקודות)` : c.zone?.type === 'line' ? 'קו מסומן' : 'כל התמונה'; };
+  drawZoneText();
+
+  let faceSwitch;
+  const alertEnabled = (t) => (c.analysis === 'smart' && (t !== 'stranger' || c.faceRecognition)) || t === 'none';
+  const alertRadios = radioGroup('alert', [['stranger', 'רק אדם לא מורשה (זר)'], ['person', 'כל אדם'], ['none', 'ללא התראה']],
+    c.alertType, (v) => { c.alertType = v; }, alertEnabled);
+  const faceBox = h('div');
+  const drawFace = () => {
+    faceSwitch = switchRow('זיהוי פנים במצלמה הזו', faceSupported ? null : 'לא זמין בשרת הזה', c.faceRecognition, (v) => {
+      c.faceRecognition = v;
+      if (!v && c.alertType === 'stranger') c.alertType = 'person';
+      alertRadios.redraw(c.alertType);
+    }, !faceSupported || c.analysis !== 'smart');
+    faceBox.replaceChildren(faceSwitch);
+  };
+  drawFace();
+  const analysisRadios = radioGroup('analysis', [['smart', 'חכם — זיהוי אנשים / רכבים / בעלי חיים'], ['motion', 'תנועה בלבד (ללא התראות)']],
+    c.analysis, (v) => {
+      c.analysis = v;
+      if (v === 'motion') { c.alertType = 'none'; c.faceRecognition = false; }
+      drawFace(); alertRadios.redraw(c.alertType); zoneBtn.disabled = isNew || v !== 'smart';
+    });
+
+  const zoneBtn = h('button', { class: 'btn', text: 'סימון', disabled: isNew || c.analysis !== 'smart', onclick: () => zoneEditor(cam, c.zone, (z) => { c.zone = z; drawZoneText(); }) });
+  const err = h('p', { class: 'small c-red' });
+  const saveBtn = h('button', { class: 'btn primary', text: 'שמירה' });
+
+  saveBtn.addEventListener('click', async () => {
+    const problems = [];
+    if (!name.value.trim()) problems.push('שם');
+    if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip.value.trim())) problems.push('כתובת IP');
+    if (BAD.test(user.value)) problems.push('שם משתמש (בלי סימנים מיוחדים)');
+    if (isNew && !pass.value) problems.push('סיסמה');
+    if (BAD.test(pass.value)) problems.push('סיסמה — רק אותיות ומספרים');
+    const d = Number(days.value);
+    if (!Number.isInteger(d) || d < 1 || d > 365) problems.push('ימים 1-365');
+    const t = Number(tilt.value);
+    if (!(t >= -45 && t <= 45)) problems.push('הטיה -45..45');
+    if (problems.length) { err.textContent = 'לתקן: ' + problems.join(', '); return; }
+    const body = {
+      name: name.value.trim(), ip: ip.value.trim(), username: user.value,
+      analysis: c.analysis, alertType: c.alertType, faceRecognition: c.faceRecognition,
+      retentionDays: d, rotation: Number(rot.value), tilt: t, zone: c.zone,
+    };
+    if (pass.value) body.password = pass.value;
+    saveBtn.disabled = true; err.textContent = ''; err.className = 'small muted';
+    err.textContent = 'שומר... (שינוי חיבור/ניתוח/אזור מפעיל מחדש את מערכת המצלמות, כדקה)';
+    try {
+      const r = isNew ? await api('POST', '/cameras/', body) : await api('PUT', `/cameras/${cam.id}`, body);
+      if (r.frigateError) toast('נשמר, אבל Frigate החזיר שגיאה: ' + r.frigateError, 'error');
+      else toast('המצלמה נשמרה', 'ok');
+      m.close();
+      await loadCams(); renderCamSub();
+    } catch (e) {
+      err.className = 'small c-red'; err.textContent = 'שגיאה: ' + e.message;
+    } finally { saveBtn.disabled = false; }
+  });
+
+  const m = modal([
+    h('h2', { text: isNew ? 'מצלמה חדשה' : `עריכת ${cam.name}` }),
+    h('div', { class: 'form' },
+      h('h3', { text: 'חיבור' }),
+      h('label', {}, 'שם', name),
+      h('label', {}, 'כתובת IP', ip),
+      h('label', {}, 'שם משתמש של המצלמה', user),
+      h('label', {}, isNew ? 'סיסמת המצלמה' : 'סיסמה', pass),
+      h('p', { class: 'muted small', text: 'בלי הסימנים @ # & ? % / : , ; \' " \\ או רווח. הסיסמה נשמרת רק במחשב הבית, מוצפנת.' }),
+      h('h3', { text: 'ניתוח' }), analysisRadios,
+      h('h3', { text: 'זיהוי פנים' }), faceBox,
+      h('h3', { text: 'התראה' }), alertRadios,
+      h('h3', { text: 'אזור או קו' }), h('div', { class: 'row' }, zoneText, zoneBtn),
+      isNew && h('p', { class: 'muted small', text: 'אפשר לסמן אזור אחרי שמירת המצלמה.' }),
+      h('h3', { text: 'שמירת הקלטות' }), h('label', {}, 'ימים (1-365)', days),
+      h('h3', { text: 'סיבוב תצוגה' }), h('div', { class: 'row' }, h('label', { class: 'grow' }, 'סיבוב', rot), h('label', { class: 'grow' }, 'הטיה (מעלות)', tilt))),
+    err,
+    h('div', { class: 'actions' },
+      saveBtn,
+      h('button', { class: 'btn', text: 'ביטול', onclick: () => m.close() }),
+      !isNew && h('span', { class: 'grow' }),
+      !isNew && h('button', { class: 'linkbtn', text: 'הסרת המצלמה', onclick: async () => {
+        if (!await confirmBox(`להסיר את ${cam.name}?`, 'המצלמה תוסר מהמערכת. הקלטות קיימות יימחקו לפי זמן השמירה.', 'הסרה')) return;
+        try { await api('DELETE', `/cameras/${cam.id}`); toast('המצלמה הוסרה', 'ok'); m.close(); await loadCams(); renderCamSub(); }
+        catch (e) { toast('שגיאה: ' + e.message, 'error'); }
+      } })),
+  ]);
+}
+
+// Zone editor on a native-orientation snapshot (points relative 0..1, as Frigate sees them).
+function zoneEditor(cam, initial, onDone) {
+  let type = initial?.type || 'polygon';
+  let points = (initial?.points || []).map((p) => [...p]);
+  const img = h('img', { src: `${base()}/cameras/${cam.id}/snapshot?h=720&t=${Date.now()}`, alt: '' });
+  const canvas = h('canvas');
+  const hint = h('span', { class: 'muted small' });
+  const typeChips = h('div', { class: 'row' });
+
+  const draw = () => {
+    const w = canvas.width = img.clientWidth, hh = canvas.height = img.clientHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, w, hh);
+    const px = points.map(([x, y]) => [x * w, y * hh]);
+    if (type === 'polygon' && px.length >= 3) {
+      ctx.beginPath(); px.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.closePath();
+      ctx.fillStyle = 'rgba(255,235,59,.25)'; ctx.fill();
+    }
+    ctx.strokeStyle = '#ffeb3b'; ctx.lineWidth = 3;
+    if (px.length >= 2) { ctx.beginPath(); px.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); if (type === 'polygon' && px.length >= 3) ctx.closePath(); ctx.stroke(); }
+    px.forEach(([x, y], i) => { ctx.beginPath(); ctx.arc(x, y, i === 0 && type === 'polygon' ? 8 : 5, 0, Math.PI * 2); ctx.fillStyle = '#ffeb3b'; ctx.fill(); });
+    hint.textContent = type === 'line' ? `לחץ על שתי נקודות (${points.length}/2)` : `לחץ על פינות האזור, 3 ומעלה (${points.length}/20)`;
+    typeChips.replaceChildren(
+      h('span', { class: 'chip click' + (type === 'polygon' ? ' on' : ''), text: 'אזור', onclick: () => { type = 'polygon'; points = []; draw(); } }),
+      h('span', { class: 'chip click' + (type === 'line' ? ' on' : ''), text: 'קו', onclick: () => { type = 'line'; points = []; draw(); } }),
+      hint);
+  };
+  img.addEventListener('load', draw);
+  img.addEventListener('error', () => { hint.textContent = 'לא ניתן לטעון תמונה מהמצלמה'; });
+  canvas.addEventListener('click', (e) => {
+    const r = canvas.getBoundingClientRect();
+    const p = [Math.round(((e.clientX - r.left) / r.width) * 1000) / 1000, Math.round(((e.clientY - r.top) / r.height) * 1000) / 1000];
+    const max = type === 'line' ? 2 : 20;
+    if (points.length >= max) { if (type === 'line') points = []; else return; }
+    points.push(p); draw();
+  });
+  const valid = () => (type === 'line' ? points.length === 2 : points.length >= 3 && points.length <= 20);
+  const onResize = () => draw();
+  window.addEventListener('resize', onResize);
+
+  const m = modal([
+    h('h2', { text: `סימון אזור — ${cam.name}` }),
+    typeChips,
+    h('div', { class: 'zone-wrap', style: { marginTop: '8px' } }, img, canvas),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn primary', text: 'שמירה', onclick: () => { if (!valid()) return toast(type === 'line' ? 'צריך שתי נקודות' : 'צריך לפחות 3 נקודות', 'error'); onDone({ type, points }); m.close(); } }),
+      h('button', { class: 'btn', text: 'בטל נקודה', onclick: () => { points.pop(); draw(); } }),
+      h('button', { class: 'btn', text: 'כל התמונה', onclick: () => { onDone(null); m.close(); } }),
+      h('button', { class: 'btn', text: 'ביטול', onclick: () => m.close() })),
+    h('p', { class: 'muted small', text: 'הזיהוי וההתראות יפעלו רק בתוך האזור (או במעבר הקו). השינוי נשמר בלחיצה על "שמירה" בחלון המצלמה.' }),
+  ], { wide: true, onClose: () => window.removeEventListener('resize', onResize) });
+}
+
+// ─── Start ───────────────────────────────────────────────────────────────────
+(async () => {
+  S.cfg = await window.alarm.getConfig();
+  renderSettings();
+  renderControl();
+  if (!S.cfg.serverUrl || !S.cfg.hasKey) showView('settings');
+  pollLoop();
+})();

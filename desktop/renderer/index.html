@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http: https:; media-src http: https:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>אזעקה סיני</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>אזעקה סיני</h1>
+    <nav id="nav">
+      <button data-view="control" class="active">בקרה</button>
+      <button data-view="sensors">חיישנים</button>
+      <button data-view="generator">גנרטור</button>
+      <button data-view="cameras">מצלמות</button>
+      <button data-view="history">היסטוריה</button>
+      <button data-view="settings">הגדרות</button>
+    </nav>
+    <div class="conn">
+      <span id="conn-dot" class="dot"></span>
+      <span id="conn-text">מתחבר...</span>
+      <span id="conn-detail" class="muted small"></span>
+    </div>
+  </header>
+
+  <main>
+    <!-- ── Control ── -->
+    <section id="view-control" class="view active">
+      <div class="narrow">
+        <div id="status-card" class="card status-card">
+          <div id="status-text" class="status-text">מתחבר...</div>
+          <div id="status-breached" class="status-breached hidden"></div>
+          <div id="status-bypassed" class="status-bypassed hidden"></div>
+        </div>
+        <div id="timer2" class="card timer hidden"><span id="timer2-value"></span></div>
+        <div id="siren-card" class="card siren-card hidden">
+          <span>הסירנה של המצלמות (M20) דולקת</span>
+          <button id="siren-stop" class="btn danger">עצור סירנה</button>
+        </div>
+        <p id="zone-hint" class="hint">בחר מעגל לדריכה</p>
+        <div id="zones" class="zones"></div>
+      </div>
+    </section>
+
+    <!-- ── Sensors ── -->
+    <section id="view-sensors" class="view">
+      <div class="narrow">
+        <h2>ניהול חיישנים</h2>
+        <p class="muted">כבה חיישן כדי לבטל אותו בבקר</p>
+        <div id="sensor-list" class="list"></div>
+      </div>
+    </section>
+
+    <!-- ── Generator ── -->
+    <section id="view-generator" class="view">
+      <div class="narrow">
+        <h2>גנרטור</h2>
+        <div class="card gen-card">
+          <div class="gen-hours"><span id="gen-hourglass">⏳</span> <span id="gen-hours">0.0</span> שעות מנוע</div>
+          <div id="gen-status" class="gen-status">מתחבר...</div>
+          <div id="gen-status2" class="gen-status2"></div>
+          <div class="gen-faults">
+            <span id="gen-oil" class="chip">לחץ שמן</span>
+            <span id="gen-temp" class="chip">חום מנוע</span>
+          </div>
+        </div>
+        <div class="card">
+          <div class="muted small">מצב הבורר</div>
+          <div id="gen-modes" class="gen-modes">
+            <span data-mode="disabled">מנוטרל</span>
+            <span data-mode="automatic">אוטו</span>
+            <span data-mode="manual">ידני</span>
+            <span data-mode="maintenance">טיפול</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── Cameras ── -->
+    <section id="view-cameras" class="view">
+      <div class="subnav" id="cam-subnav">
+        <button data-sub="live" class="active">צפייה חיה</button>
+        <button data-sub="recordings">הקלטות</button>
+        <button data-sub="range">שמירת קטע לפי שעות</button>
+        <button data-sub="camsettings">הגדרות מצלמות</button>
+        <span id="cam-state" class="cam-state muted small"></span>
+      </div>
+      <div id="cam-live" class="sub active"></div>
+      <div id="cam-recordings" class="sub"></div>
+      <div id="cam-range" class="sub"></div>
+      <div id="cam-camsettings" class="sub"></div>
+    </section>
+
+    <!-- ── History ── -->
+    <section id="view-history" class="view">
+      <div class="narrow">
+        <div class="row space">
+          <h2>היסטוריה</h2>
+          <div class="row">
+            <button id="hist-refresh" class="btn">רענון</button>
+            <button id="hist-clear" class="btn outline">ניקוי</button>
+          </div>
+        </div>
+        <p class="muted small">האירועים נשמרים בשרת (אזעקה, דריכה, נטרול, התראות מצלמות).</p>
+        <div id="hist-list" class="list"></div>
+      </div>
+    </section>
+
+    <!-- ── Settings ── -->
+    <section id="view-settings" class="view">
+      <div class="narrow">
+        <h2>חיבור לשרת</h2>
+        <div class="card form">
+          <label>כתובת השרת
+            <input id="cfg-url" type="text" dir="ltr" placeholder="http://100.x.x.x:3000" spellcheck="false">
+          </label>
+          <p class="muted small">Tailscale: ‎http://100.x.x.x:3000‎ · בבית: ‎http://192.168.1.92:3000</p>
+          <label>מפתח API
+            <input id="cfg-key" type="password" dir="ltr" spellcheck="false" autocomplete="off">
+          </label>
+          <p id="cfg-key-note" class="muted small"></p>
+          <div class="row">
+            <button id="cfg-save" class="btn primary">שמירה ובדיקה</button>
+            <span id="cfg-result" class="small"></span>
+          </div>
+        </div>
+        <p class="muted small">המפתח נשמר מוצפן במחשב הזה (הצפנת Windows) ולא נשלח לשום מקום מלבד השרת שלך. F12 פותח כלי בדיקה.</p>
+        <p id="app-version" class="muted small"></p>
+      </div>
+    </section>
+  </main>
+
+  <div id="dl-bar" class="dl-bar hidden">
+    <span id="dl-text"></span>
+    <div class="dl-track"><div id="dl-fill" class="dl-fill"></div></div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <div id="modal-root"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
