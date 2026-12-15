@@ -128,6 +128,10 @@ class CameraRepository(context: Context) {
     suspend fun deleteCamera(id: String) = call { it.deleteCamera(id) }
     suspend fun events(camera: String?, before: Double?) =
         call { it.events(camera, before?.let { b -> "%.3f".format(java.util.Locale.US, b) }) }
+    suspend fun eventsBetween(camera: String, after: Double, before: Double) = call {
+        it.events(camera, "%.0f".format(java.util.Locale.US, before), 200, "%.0f".format(java.util.Locale.US, after))
+    }
+    suspend fun recordings(cameraId: String, after: Long, before: Long) = call { it.recordings(cameraId, after, before) }
     suspend fun faces() = call { it.faces() }
     suspend fun deleteFace(name: String) = call { it.deleteFace(name) }
     suspend fun addFace(name: String, bytes: ByteArray, mime: String) =
@@ -139,6 +143,10 @@ class CameraRepository(context: Context) {
         "${baseUrl()}/cameras/$cameraId/live" + if (sub) "?quality=sub" else ""
     suspend fun eventThumbUrl(eventId: String) = "${baseUrl()}/cameras/events/$eventId/thumbnail"
     suspend fun eventSnapshotUrl(eventId: String) = "${baseUrl()}/cameras/events/$eventId/snapshot"
+    /** Recorded video between two unix seconds (one continuous block, ≤ 2 hours). */
+    suspend fun exportUrl(cameraId: String, start: Long, end: Long) = "${baseUrl()}/cameras/$cameraId/export?start=$start&end=$end"
+    suspend fun frameUrl(cameraId: String, t: Double, height: Int) =
+        "${baseUrl()}/cameras/$cameraId/frame?t=${"%.1f".format(java.util.Locale.US, t)}&h=$height"
     suspend fun eventClipUrl(eventId: String) = "${baseUrl()}/cameras/events/$eventId/clip"
 
     suspend fun bytes(url: String): ByteArray = withContext(Dispatchers.IO) {

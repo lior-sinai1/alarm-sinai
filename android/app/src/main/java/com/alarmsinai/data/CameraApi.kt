@@ -6,6 +6,7 @@ import com.alarmsinai.data.model.CamerasOverview
 import com.alarmsinai.data.model.EventsResponse
 import com.alarmsinai.data.model.FacesResponse
 import com.alarmsinai.data.model.GenericResponse
+import com.alarmsinai.data.model.RecordingsResponse
 import com.alarmsinai.data.model.ScanResponse
 import okhttp3.RequestBody
 import retrofit2.http.Body
@@ -43,8 +44,13 @@ interface CameraApi {
     suspend fun events(
         @Query("camera") camera: String? = null,
         @Query("before") before: String? = null,
-        @Query("limit") limit: Int = 50
+        @Query("limit") limit: Int = 50,
+        @Query("after") after: String? = null
     ): EventsResponse
+
+    /** Stretches of time that have footage: blocks = [[start, end], ...] unix seconds. */
+    @GET("cameras/{id}/recordings")
+    suspend fun recordings(@Path("id") id: String, @Query("after") after: Long, @Query("before") before: Long): RecordingsResponse
 
     @GET("cameras/faces")
     suspend fun faces(): FacesResponse

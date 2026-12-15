@@ -129,6 +129,8 @@ private fun ClipDialog(vm: CamerasViewModel, e: CameraEvent, rotation: Int, tilt
     var url by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf(!e.hasClip) }
     var player by remember { mutableStateOf<ExoPlayer?>(null) }
+    var rate by remember { mutableFloatStateOf(1f) }
+    val zoom = rememberZoomState(e.id)
     LaunchedEffect(e.id) { url = vm.repo.eventClipUrl(e.id) }
 
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -137,11 +139,13 @@ private fun ClipDialog(vm: CamerasViewModel, e: CameraEvent, rotation: Int, tilt
             if (failed) {
                 // No clip (or it failed) — show the event snapshot instead.
                 val (bmp, _) = rememberAuthBitmap(vm.repo, "snap-" + e.id) { vm.repo.eventSnapshotUrl(e.id) }
-                if (bmp != null) RotatedImage(bmp, rotation, tilt, Modifier.fillMaxSize())
+                ZoomBox(zoom, Modifier.fillMaxSize()) {
+                    if (bmp != null) RotatedImage(bmp, rotation, tilt, Modifier.fillMaxSize())
+                }
             } else if (u != null) {
                 ZoomableVideo(
                     repo = vm.repo, url = u, live = false, rotation = rotation, tilt = tilt,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.fillMaxSize(), zoomState = zoom, speed = rate,
                     onPlayer = { player = it }, onError = { failed = true }
                 )
             }
@@ -156,13 +160,13 @@ private fun ClipDialog(vm: CamerasViewModel, e: CameraEvent, rotation: Int, tilt
                 }
                 if (!failed) TextButton(onClick = { failed = true }) { Text("תמונה", color = Color.White) }
             }
-            if (!failed) player?.let { PlayerControls(it, Modifier.align(Alignment.BottomCenter)) }
+            if (!failed) player?.let { PlayerControls(it, rate, { r -> rate = r }, Modifier.align(Alignment.BottomCenter)) }
         }
     }
 }
 
 @Composable
-private fun PlayerControls(player: ExoPlayer, modifier: Modifier) {
+private fun PlayerControls(player: ExoPlayer, rate: Float, onRate: (Float) -> Unit, modifier: Modifier) {
     var pos by remember { mutableLongStateOf(0L) }
     var dur by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(true) }
@@ -175,8 +179,27 @@ private fun PlayerControls(player: ExoPlayer, modifier: Modifier) {
             delay(300)
         }
     }
+    Column(modifier.fillMaxWidth().background(Color(0x88000000)).padding(horizontal = 8.dp)) {
     Row(
-        modifier.fillMaxWidth().background(Color(0x88000000)).padding(horizontal = 8.dp),
+        Modifier.fillMaxWidth().padding(top = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text("מהירות", color = Color.Gray, fontSize = 11.sp)
+        listOf(0.5f, 1f, 2f, 4f, 8f).forEach { r ->
+            val on = rate == r
+            Text(
+                if (r == 0.5f) "½x" else "${r.toInt()}x",
+                color = if (on) Color.Black else Color.White, fontSize = 13.sp,
+                modifier = Modifier
+                    .background(if (on) Color.White else Color(0x33FFFFFF), androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
+                    .clickable { onRate(r) }
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
+            )
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = {
@@ -193,4 +216,5 @@ private fun PlayerControls(player: ExoPlayer, modifier: Modifier) {
         )
         Text("%d:%02d".format(pos / 60000, pos / 1000 % 60), color = Color.White, fontSize = 12.sp)
     }
+}
 }

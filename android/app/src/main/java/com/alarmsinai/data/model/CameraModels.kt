@@ -89,6 +89,8 @@ data class Face(val name: String = "", val images: Int = 0)
 
 data class EventsResponse(val ok: Boolean = false, val events: List<CameraEvent> = emptyList())
 
+data class RecordingsResponse(val ok: Boolean = false, val blocks: List<List<Double>> = emptyList())
+
 data class CameraEvent(
     val id: String = "",
     val cameraId: String = "",
