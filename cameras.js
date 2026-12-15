@@ -246,9 +246,16 @@ function readBody(res) {
   });
 }
 
-async function frigateLogin() {
+// One login at a time; the old cookie stays in use until the new one arrives, so
+// requests sent meanwhile don't go out without a cookie (→ 401).
+let loginPromise = null;
+function frigateLogin() {
+  if (!loginPromise) loginPromise = doFrigateLogin().finally(() => { loginPromise = null; });
+  return loginPromise;
+}
+
+async function doFrigateLogin() {
   if (!FRIGATE_PASSWORD) throw new Error('FRIGATE_PASSWORD not set');
-  frigateCookie = null;
   const body = JSON.stringify({ user: FRIGATE_USER, password: FRIGATE_PASSWORD });
   const res = await rawRequest('POST', '/api/login', {
     headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }, body,
@@ -260,7 +267,6 @@ async function frigateLogin() {
   frigateCookie = token;
 }
 
-// Returns the raw response (stream). Logs in on first use and once more on 401.
 async function frigateRequest(method, p, opts = {}) {
   if (!frigateCookie) await frigateLogin();
   let res = await rawRequest(method, p, opts);
@@ -298,6 +304,138 @@ async function proxy(req, res, p, { timeout = 30000 } = {}) {
     if (!res.headersSent) res.status(502).json({ ok: false, error: e.message });
     else res.destroy();
   }
+}
+
+// ─── Live video over Frigate's WebSocket ───────────────────────────────────────
+// Frigate 0.18 no longer exposes go2rtc's HTTP API (/api/go2rtc/api/stream.mp4 → 404);
+// live video is only at /live/mse/api/ws (go2rtc "MSE": ask with the codecs we accept,
+// then binary fMP4 pieces arrive). The pieces joined together are a normal fragmented
+// MP4, so the apps keep getting a plain video/mp4 stream from /cameras/:id/live.
+// A small WebSocket client on Node's own modules (no extra npm package to install).
+const MSE_CODECS = 'avc1.640029,avc1.64002A,avc1.640033,hvc1.1.6.L153.B0,mp4a.40.2,mp4a.40.5';
+
+function wsConnect(p) {
+  return new Promise((resolve, reject) => {
+    const req = frigateMod.request({
+      host: FRIGATE_URL.hostname,
+      port: FRIGATE_URL.port || (frigateMod === https ? 443 : 80),
+      path: p, agent: false,
+      ...(frigateMod === https ? { rejectUnauthorized: !isLoopback } : {}),
+      headers: {
+        Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': crypto.randomBytes(16).toString('base64'),
+        ...(frigateCookie ? { Cookie: frigateCookie } : {}),
+      },
+    });
+    req.on('upgrade', (res, socket, head) => { socket.setTimeout(0); resolve({ socket, head }); });
+    req.on('response', (res) => { res.resume(); const e = new Error(`frigate live → ${res.statusCode}`); e.status = res.statusCode; reject(e); });
+    req.on('error', reject);
+    req.setTimeout(10000, () => req.destroy(new Error('frigate live timeout')));
+    req.end();
+  });
+}
+
+async function frigateWs(p) {
+  if (!frigateCookie) await frigateLogin();
+  try {
+    return await wsConnect(p);
+  } catch (e) {
+    if (e.status !== 401) throw e;
+    await frigateLogin();
+    return wsConnect(p);
+  }
+}
+
+// Client → server frames must be masked.
+function wsSend(socket, opcode, payload) {
+  const len = payload.length;
+  const head = len < 126 ? Buffer.alloc(2) : len < 65536 ? Buffer.alloc(4) : Buffer.alloc(10);
+  head[0] = 0x80 | opcode;
+  if (len < 126) head[1] = 0x80 | len;
+  else if (len < 65536) { head[1] = 0x80 | 126; head.writeUInt16BE(len, 2); }
+  else { head[1] = 0x80 | 127; head.writeBigUInt64BE(BigInt(len), 2); }
+  const mask = crypto.randomBytes(4);
+  const body = Buffer.from(payload);
+  for (let i = 0; i < body.length; i++) body[i] ^= mask[i & 3];
+  socket.write(Buffer.concat([head, mask, body]));
+}
+
+// Calls onMessage(opcode, data) per whole message (1 = text, 2 = binary); answers pings.
+function wsRead(socket, head, onMessage, onClose) {
+  let buf = head && head.length ? Buffer.from(head) : Buffer.alloc(0);
+  let parts = [], partsOp = 0;
+  const parse = () => {
+    for (;;) {
+      if (buf.length < 2) return;
+      const fin = buf[0] & 0x80, op = buf[0] & 0x0f, masked = buf[1] & 0x80;
+      let len = buf[1] & 0x7f, off = 2;
+      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+      const maskAt = off;
+      if (masked) off += 4;
+      if (buf.length < off + len) return;
+      const data = Buffer.from(buf.subarray(off, off + len));
+      if (masked) for (let i = 0; i < data.length; i++) data[i] ^= buf[maskAt + (i & 3)];
+      buf = buf.subarray(off + len);
+      if (op === 8) { onClose(); return; }
+      if (op === 9) { wsSend(socket, 10, data); continue; }
+      if (op === 10) continue;
+      if (op !== 0) { partsOp = op; parts = []; }
+      parts.push(data);
+      if (fin) { const msg = parts.length === 1 ? parts[0] : Buffer.concat(parts); parts = []; onMessage(partsOp, msg); }
+    }
+  };
+  socket.on('data', (d) => { buf = buf.length ? Buffer.concat([buf, d]) : d; parse(); });
+  parse();
+}
+
+// Streams go2rtc's MSE output for stream [src] to the HTTP response as video/mp4.
+async function proxyLive(req, res, src) {
+  let ws;
+  try {
+    ws = await frigateWs(`/live/mse/api/ws?src=${encodeURIComponent(src)}`);
+  } catch (e) {
+    return res.status(502).json({ ok: false, error: e.message });
+  }
+  const { socket, head } = ws;
+  let started = false, paused = false, done = false;
+  const end = () => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    socket.destroy();
+    if (!res.headersSent) res.status(504).json({ ok: false, error: 'no video from camera' });
+    else if (!res.writableEnded) res.end();
+  };
+  const timer = setTimeout(() => { if (!started) end(); }, 15000);
+  req.on('close', end);
+  socket.on('close', end);
+  socket.on('error', end);
+  wsRead(socket, head, (op, data) => {
+    if (op === 1) {
+      let m; try { m = JSON.parse(data.toString()); } catch { return; }
+      if (m.type === 'error') {
+        if (!res.headersSent) res.status(502).json({ ok: false, error: String(m.value) });
+        end();
+      }
+      return;
+    }
+    if (op !== 2 || done) return;
+    if (!started) {
+      started = true;
+      clearTimeout(timer);
+      res.status(200);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    // Slow viewer (phone away from home): stop reading until it catches up.
+    if (!res.write(data) && !paused) {
+      paused = true;
+      socket.pause();
+      res.once('drain', () => { paused = false; socket.resume(); });
+    }
+  }, end);
+  wsSend(socket, 1, Buffer.from(JSON.stringify({ type: 'mse', value: MSE_CODECS })));
 }
 
 // ─── Frigate config ──────────────────────────────────────────────────────────
@@ -843,12 +981,12 @@ function setup(app, h) {
     await proxy(req, res, `/api/${c.id}/recordings/${t.toFixed(2)}/snapshot.jpg?height=${h}`);
   }));
 
-  // Live fMP4 from go2rtc (inside Frigate). ?quality=sub for the grid / slow links.
+  // Live fMP4 from go2rtc (inside Frigate, over its WebSocket). ?quality=sub for the grid / slow links.
   r.get('/:id/live', wrap(async (req, res) => {
     const c = findCam(req.params.id);
     if (!c) return res.status(404).json({ ok: false, error: 'not found' });
     const src = req.query.quality === 'sub' ? `${c.id}_sub` : c.id;
-    await proxy(req, res, `/api/go2rtc/api/stream.mp4?src=${encodeURIComponent(src)}`, { timeout: 20000 });
+    await proxyLive(req, res, src);
   }));
 
   app.use('/cameras', r);
